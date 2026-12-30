@@ -416,7 +416,7 @@ __global__ void k_res(float *S, const float *U, ResP p, int D) {   /* a block a 
 }
 
 /* a GDP head: conv + SiLU, L2 norms, decay, the Householder steps, the read, the gate and the grouped RMSNorm */
-struct GdpP { const float *qc, *kc, *vc, *A, *dtb, *on; float *hq, *hk, *hv, *st; int H, dk, dv, nh, Cq, Ck, Cv; float eps; };
+struct GdpP { const float *qc, *kc, *vc, *A, *dtb, *on; float *hq, *hk, *hv, *st; int H, dk, dv, nh, Cq, Ck, Cv; float eps, gmin; };
 __global__ void __launch_bounds__(256) k_gdp(const float *P, const float *G, float *Y, GdpP p) {
     const int h = blockIdx.x, tid = threadIdx.x, dk = 128, dv = 64, nh = 3;
     __shared__ float qs[128], ks[3][128], vs[3][64], ys[64], red[8];
@@ -442,7 +442,7 @@ __global__ void __launch_bounds__(256) k_gdp(const float *P, const float *G, flo
     }
     __syncthreads();
     const float dec = G[h], sp = dec + p.dtb[h] > 20.f ? dec + p.dtb[h] : log1pf(expf(dec + p.dtb[h]));
-    const float al = expf(-expf(p.A[h]) * sp);
+    const float al = expf(fmaxf(-expf(p.A[h]) * sp, p.gmin));
     const int a = tid >> 2, part = tid & 3;   /* row a of the state, columns part*32 .. +32 */
     float *Sr = p.st + ((size_t)h * dv + a) * dk + part * 32;
     float st[32];
@@ -663,7 +663,7 @@ __global__ void k_attn_merge(const float *part, const float *pmd, float *o, int 
 __device__ __forceinline__ uint32_t h2u(float x, float y) { __half2 h = __floats2half2_rn(x, y); return *reinterpret_cast<uint32_t *>(&h); }
 template <typename KT>
 __global__ void __launch_bounds__(256) k_attn_tc(const float *__restrict__ q, int qld, const KT *__restrict__ kc, const KT *__restrict__ vc,
-                                                 int Tbase, int nt, float scl, float *__restrict__ Y) {
+                                                 int Tbase, int nt, float scl, float *__restrict__ Y, int ldy) {   /* 16 heads of a row of ldy */
     extern __shared__ __align__(16) unsigned char atc_sm[];
     __half *KV = reinterpret_cast<__half *>(atc_sm);                          /* K [64][AKS] or V^T [256][AVS] */
     float *Sm = reinterpret_cast<float *>(atc_sm + 256 * AVS * 2);            /* [64 rows][ASS] */
@@ -758,7 +758,7 @@ __global__ void __launch_bounds__(256) k_attn_tc(const float *__restrict__ q, in
     const int tok = qt0 + rb;
     if (tok >= nt) return;
     const float i0 = 1.f / lrow[rb * 16 + g], i1 = 1.f / lrow[rb * 16 + g + 8];
-    float *y0 = Y + (size_t)tok * 16 * 256 + g * 256 + half_ * 128, *y1 = y0 + 8 * 256;
+    float *y0 = Y + (size_t)tok * ldy + g * 256 + half_ * 128, *y1 = y0 + 8 * 256;
 #pragma unroll
     for (int n = 0; n < 16; n++) {
         *reinterpret_cast<float2 *>(y0 + n * 8 + 2 * t4) = make_float2(o[n][0] * i0, o[n][1] * i0);
@@ -1127,12 +1127,12 @@ __global__ void k_kvput(KT *kc, KT *vc, const float *kn, const float *vn, int po
     for (int c = threadIdx.x; c < kd; c += blockDim.x) { kvst(kc + (size_t)pos * kd + c, kn[c]); kvst(vc + (size_t)pos * kd + c, vn[c]); }
 }
 
-/* the router: sigmoid, the bias for the choice, top k by the biased keys, weights the unbiased scores normalized */
-__global__ void k_route(const float *lg, const float *bias, float *out, int E, int K, float scale) {
+/* the router: sigmoid, the bias for the choice (on the scores, or on the logits), top k by the biased keys, weights the unbiased scores normalized */
+__global__ void k_route(const float *lg, const float *bias, float *out, int E, int K, float scale, int logit) {
     __shared__ float key[1024], sco[1024], bv[32]; __shared__ int bi[32], pick[KMAX];
     const int tid = threadIdx.x;
     lg += (size_t)blockIdx.x * E; out += (size_t)blockIdx.x * 2 * KMAX;
-    for (int e = tid; e < E; e += blockDim.x) { sco[e] = sigm(lg[e]); key[e] = sco[e] + bias[e]; }
+    for (int e = tid; e < E; e += blockDim.x) { sco[e] = sigm(lg[e]); key[e] = (logit ? lg[e] : sco[e]) + bias[e]; }
     __syncthreads();
     for (int k = 0; k < K; k++) {
         float v = -INFINITY; int ix = -1;
@@ -1423,7 +1423,7 @@ static void gemv(float *y, const float *x, const DMat &m, int ep = EP_STORE, flo
     if (m.kind == 4 && D.q8 == 2) {
         k_q8<<<(m.I / 32 + 7) / 8, 256, 0, D.st>>>(x, m.I, D.xq, D.xqs, D.xqsum);
         k_gemv_q4p<<<blocks, 256, 0, D.st>>>(y, D.xq, D.xqs, D.xqsum, m.q, m.s, m.O, m.I, ep, g_m->clamp, y2);
-    } else if (m.kind == 4 && D.q8) k_gemv_q4<<<blocks, 256, (size_t)m.I + (size_t)m.I / 32 * 8, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
+    } else if (m.kind == 4 && (D.q8 || sm > 64 * 1024)) k_gemv_q4<<<blocks, 256, (size_t)m.I + (size_t)m.I / 32 * 8, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
     else if (m.kind == 16) k_gemv_bf16<<<blocks, 256, sm, D.st>>>(y, x, (const uint16_t *)m.q, m.O, m.I);
     else if (m.kind == 4) k_gemv_i4<<<blocks, 256, sm, D.st>>>(y, x, m.q, m.s, m.O, m.I, ep, g_m->clamp);
     else if (m.kind == 8) k_gemv_i8<<<blocks, 256, sm, D.st>>>(y, x, (const int8_t *)m.q, m.s, m.O, m.I);
@@ -1441,7 +1441,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
         NC_SMEM_ATTR(f, 64 * 1024);
     NC_SMEM_ATTR((const void *)k_attn, 64 * 1024);
     { const char *e = getenv("NC_KV16"), *sa = getenv("NC_SPLIT_ATTN"), *at = getenv("NC_ATTN_TC");   /* the f16 K/V cache: the split decode and the tensor-core prompt read it */
-      D.kv16 = (!e || atoi(e)) && (!sa || atoi(sa)) && (!at || atoi(at)) && m->hd == 256 && m->nh == 16; }
+      D.kv16 = (!e || atoi(e)) && (!sa || atoi(sa)) && (!at || atoi(at)) && m->hd == 256 && m->nh % 16 == 0; }
     D.b = (DBlock *)calloc(m->nb + 1, sizeof(DBlock));   /* (+1: the MTP head's block, m->b[nb]) */
     size_t dense0 = 0; { size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot)); dense0 = fr; }
     for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) {
@@ -1521,7 +1521,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     { int sms = 0; cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); D.max_split = sms > 0 ? 2 * sms : 96;
       const char *e = getenv("NC_ATTN_SPLITS"); D.max_split = (e && atoi(e) > 0 ? atoi(e) : 8) * std::max(sms, 1); if (D.max_split > 1000) D.max_split = 1000;
       e = getenv("NC_ATTN_ROWS"); D.attn_rows = e && atoi(e) >= 16 ? atoi(e) : 64; }
-    if (m->hd != 256 || m->nh > AT_H) D.split_attn = 0;
+    if (m->hd != 256) D.split_attn = 0;
     D.apart = dzero((size_t)D.max_split * m->nh * 256); D.apmd = dzero((size_t)D.max_split * m->nh * 2);
     /* the card's share of a step's misses: 0.55 measured on x16 links (~26-28 GB/s), in proportion below 20 GB/s:
      * the link timed as four 256 MiB bursts from pinned memory, the fastest kept (a
@@ -1557,11 +1557,13 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     /* an expert's rows 64 an item where a layer's picks come to 64 an expert on average, else 32 (NC_MX_TM=32 always) */
     { const char *e = getenv("NC_GEMM_DB"); D.gemm_db = !e || atoi(e); }
     { const char *e = getenv("NC_ATTN_KS4"); D.ks4 = !e || atoi(e); }
-    { const char *e = getenv("NC_ATTN_DMMA"); D.dmma = (!e || atoi(e)) && D.kv16 && m->nh == 16 && D.max_split >= 4; }
+    { const char *e = getenv("NC_ATTN_DMMA"); D.dmma = (!e || atoi(e)) && D.kv16 && D.max_split >= 4; }
     { const char *e = getenv("NC_MX_TM"); D.mtm = (!e || atoi(e) == 64) && D.gemm_tc ? 64 : 32; }
     { const char *e = getenv("NC_FREE_ALL"); D.free_all = !e || atoi(e); }
     { const char *e = getenv("NC_Q8"); D.q8 = e ? atoi(e) : 2; }   /* 2 the input quantized once a product, 1 in every block, 0 the 4-bit products in float */
-    D.xq = (int8_t *)dmalloc(16384); D.xqs = dzero(512); D.xqsum = (int *)dmalloc(512 * 4);
+    {   /* the quantized input, as wide as the widest product's (Flash's dense w2: 22528) */
+        int mi = 16384; for (int i = 0; i < m->nb; i++) { const DBlock *d = &D.b[i]; for (const DMat *x : {&d->qkvg, &d->wo, &d->qkv, &d->w1, &d->w2, &d->sw1, &d->sw2, &d->down, &d->up}) mi = std::max(mi, x->I); }
+        D.xq = (int8_t *)dmalloc(mi); D.xqs = dzero(mi / 32); D.xqsum = (int *)dmalloc((size_t)mi / 32 * 4); }
     D.hq = (int8_t *)dmalloc((size_t)KMAX * m->einter); D.hqs = dzero((size_t)KMAX * m->einter / 32); D.hqsum = (int *)dmalloc((size_t)KMAX * m->einter / 32 * 4);
     D.hq2 = (int8_t *)dmalloc((size_t)KMAX * m->einter); D.hqs2 = dzero((size_t)KMAX * m->einter / 32); D.hqsum2 = (int *)dmalloc((size_t)KMAX * m->einter / 32 * 4);
     { const char *e = getenv("NC_PAIR"); D.pair = !e || atoi(e); }
@@ -1735,23 +1737,29 @@ static void attn_tok(NcModel *m, Block *B, DBlock *d, const float *x, float *P, 
                     dsel = D.isel; Ts = D.dsa_k;
                 } else k_dsa_kput<<<1, 128, 0, D.st>>>(d->ik8, d->iks, D.ikv, 128, d->ikn_w, d->ikn_b, m->pos);
             }
-            if (D.dmma) {   /* four slices a block, of whole 16-key steps */
+            if (D.dmma) {   /* four slices a block, of whole 16-key steps; 16 heads a launch */
                 static const int drows = getenv("NC_DSA_DROWS") ? atoi(getenv("NC_DSA_DROWS")) : 16;   /* the DSA's gathered keys: short slices, many blocks */
                 const int ar = dsel ? drows : D.attn_rows;
                 const int nb = std::max(1, std::min(D.max_split / 4, (Ts + 4 * ar - 1) / (4 * ar))), per = ((Ts + 4 * nb - 1) / (4 * nb) + 15) / 16 * 16;
-                k_attn_dmma<<<nb, 256, 0, D.st>>>(P, 0, (const __half *)d->kc, (const __half *)d->vc, Ts, per, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, dsel, 0, nullptr);
-                k_attn_merge2<<<dim3(m->nh, 4), 64, 0, D.st>>>(D.apart, D.apmd, Y, m->nh, 4 * nb);
+                for (int h0 = 0; h0 < m->nh; h0 += 16) {
+                    k_attn_dmma<<<nb, 256, 0, D.st>>>(P + (size_t)h0 * 256, 0, (const __half *)d->kc, (const __half *)d->vc, Ts, per, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, dsel, 0, nullptr);
+                    k_attn_merge2<<<dim3(16, 4), 64, 0, D.st>>>(D.apart, D.apmd, Y + (size_t)h0 * 256, 16, 4 * nb);
+                }
                 goto attn_done;
             }
-            if (D.ks4) k_attn_part<__half, true><<<ns, 256, 0, D.st>>>(P, (const __half *)d->kc, (const __half *)d->vc, T, m->nh, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, ns, 0);
-            else k_attn_part<<<ns, 256, 0, D.st>>>(P, (const __half *)d->kc, (const __half *)d->vc, T, m->nh, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, ns, 0);
-        } else {
-            k_kvput<<<1, 256, 0, D.st>>>(d->kc, d->vc, P + qd, P + qd + kd, m->pos, kd);
-            if (D.ks4) k_attn_part<float, true><<<ns, 256, 0, D.st>>>(P, (const float *)d->kc, (const float *)d->vc, T, m->nh, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, ns, 0);
-            else k_attn_part<<<ns, 256, 0, D.st>>>(P, (const float *)d->kc, (const float *)d->vc, T, m->nh, 1.f / sqrtf((float)m->hd), D.apart, D.apmd, ns, 0);
+        } else k_kvput<<<1, 256, 0, D.st>>>(d->kc, d->vc, P + qd, P + qd + kd, m->pos, kd);
+        for (int h0 = 0; h0 < m->nh; h0 += AT_H) {   /* AT_H heads a launch at most */
+            const int H = std::min(AT_H, m->nh - h0); const float *q = P + (size_t)h0 * 256, sc = 1.f / sqrtf((float)m->hd); float *y = Y + (size_t)h0 * 256;
+            if (D.kv16) {
+                if (D.ks4) k_attn_part<__half, true><<<ns, 256, 0, D.st>>>(q, (const __half *)d->kc, (const __half *)d->vc, T, H, sc, D.apart, D.apmd, ns, 0);
+                else k_attn_part<<<ns, 256, 0, D.st>>>(q, (const __half *)d->kc, (const __half *)d->vc, T, H, sc, D.apart, D.apmd, ns, 0);
+            } else {
+                if (D.ks4) k_attn_part<float, true><<<ns, 256, 0, D.st>>>(q, (const float *)d->kc, (const float *)d->vc, T, H, sc, D.apart, D.apmd, ns, 0);
+                else k_attn_part<<<ns, 256, 0, D.st>>>(q, (const float *)d->kc, (const float *)d->vc, T, H, sc, D.apart, D.apmd, ns, 0);
+            }
+            if (D.ks4 && ns <= 1000) k_attn_merge2<<<dim3(H, 4), 64, 0, D.st>>>(D.apart, D.apmd, y, H, ns);
+            else k_attn_merge<<<H, 256, 0, D.st>>>(D.apart, D.apmd, y, H, ns);
         }
-        if (D.ks4 && ns <= 1000) k_attn_merge2<<<dim3(m->nh, 4), 64, 0, D.st>>>(D.apart, D.apmd, Y, m->nh, ns);
-        else k_attn_merge<<<m->nh, 256, 0, D.st>>>(D.apart, D.apmd, Y, m->nh, ns);
         attn_done:;
     } else
     k_attn<<<m->nh, 256, (size_t)(m->hd + m->pos + 1) * 4, D.st>>>(P, d->kc, d->vc, Y, m->pos + 1, m->hd, 1.f / sqrtf((float)m->hd), P + qd, P + qd + kd);
@@ -1776,12 +1784,12 @@ static void forward_res(NcModel *m, int K) {
         res(bi > 0, pw, pr, B->rd_att, d->att_norm, D.x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, D.sc);
         if (B->ffn == 'E') {
             gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale);
+            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit);
             gemv(D.lat, D.sc, d->down);
         }
         if (B->mixer == 'M') {
             gemv(D.P, D.x, d->qkvg); gemv(D.G, D.x, d->gates);
-            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps};
+            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
             k_gdp<<<m->gH, 256, 0, D.st>>>(D.P, D.G, D.Y, g);
         } else gemv(D.P, D.x, d->qkv);
     };
@@ -1879,17 +1887,17 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         const bool resd = D.res && B->ffn == 'E';
         if (resd) {
             gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale);
+            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit);
             gemv(D.lat, D.sc, d->down);
         } else if (early) {
             gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale);
+            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale, m->rb_logit);
             gemv(D.lat, D.sc, d->down, EP_STORE, D.d_lat);
             CK(cudaEventRecord(D.rt_ev, D.st));
         }
         if (B->mixer == 'M') {
             gemv(D.P, D.x, d->qkvg); gemv(D.G, D.x, d->gates);
-            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps};
+            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
             k_gdp<<<m->gH, 256, 0, D.st>>>(D.P, D.G, D.Y, g);
             gemv(D.U, D.Y, d->wo);
         } else {
@@ -1914,7 +1922,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         }
         if (!early) {
             gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale);
+            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale, m->rb_logit);
         }
         gemv(D.P, D.x, d->sw1, EP_RELU2C); gemv(D.U, D.P, d->sw2);   /* the shared expert while the host waits for the picks */
         if (!early) {
@@ -2178,14 +2186,14 @@ extern "C" void nc_cuda_forward_t(NcModel *m, const int *toks, int T, int K, int
         for (int t = 0; t < T; t++) res(t, bi > 0, pw, pr, B->rd_att, d->att_norm, TB[t].x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, TB[t].sc);
         const bool moe = B->ffn == 'E';
         if (moe) {   /* every token's picks and latent first (the decode's early routing) */
-            for (int t = 0; t < T; t++) { gemv(TB[t].G, TB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale); }
+            for (int t = 0; t < T; t++) { gemv(TB[t].G, TB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit); }
             gemvT(T, latv, scv, d->down, EP_STORE, dlatv);
             CK(cudaEventRecord(D.rt_ev, D.st));
         }
         if (B->mixer == 'M') {
             gemvT(T, Pv, xv, d->qkvg);
             for (int t = 0; t < T; t++) gemv(TB[t].G, TB[t].x, d->gates);
-            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps};
+            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
             for (int t = 0; t < T; t++) {
                 k_gdp<<<m->gH, 256, 0, D.st>>>(TB[t].P, TB[t].G, TB[t].Y, g);
                 if (save && t < T - 1) {
@@ -2261,7 +2269,7 @@ extern "C" int nc_cuda_mtp(NcModel *m, const int *toks, int T, int pos0) {
     }
     gemvT(T, yv, catv, D.mlin);
     for (int t = 0; t < T; t++) nrm(MB[t].y, d->att_norm, MB[t].x, d->sc_norm, MB[t].sc);
-    for (int t = 0; t < T; t++) { gemv(TB[t].G, MB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale); }
+    for (int t = 0; t < T; t++) { gemv(TB[t].G, MB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit); }
     gemvT(T, latv, scv, d->down, EP_STORE, dlatv);
     CK(cudaEventRecord(D.rt_ev, D.st));
     gemvT(T, Pv, xv, d->qkv);
@@ -2754,7 +2762,7 @@ __global__ void __launch_bounds__(256) k_gdp_seq(const float *Q, const float *P,
         __syncthreads();
         const float *Gr = G + (size_t)t * ldg;
         const float dec = Gr[h], sp = dec + dtb > 20.f ? dec + dtb : log1pf(expf(dec + dtb));
-        const float al = expf(-Ah * sp);
+        const float al = expf(fmaxf(-Ah * sp, p.gmin));
 #pragma unroll
         for (int c = 0; c < 32; c++) st[c] *= al;
 #pragma unroll
@@ -2799,7 +2807,7 @@ __global__ void __launch_bounds__(128) k_gdp_prep(float *Q, float *G, int ldg, G
 #pragma unroll
     for (int i = 0; i < 4; i++) v[lane + 32 * i] = x[i] * r;
     float *Gr = G + (size_t)t * ldg;
-    if (w == 0 && lane == 0) { const float dec = Gr[h] + p.dtb[h], sp = dec > 20.f ? dec : log1pf(expf(dec)); Gr[h] = expf(-expf(p.A[h]) * sp); }
+    if (w == 0 && lane == 0) { const float dec = Gr[h] + p.dtb[h], sp = dec > 20.f ? dec : log1pf(expf(dec)); Gr[h] = expf(fmaxf(-expf(p.A[h]) * sp, p.gmin)); }
     if (w == 0 && lane >= 1 && lane <= 3) Gr[p.H + h * nh + lane - 1] = sigm(Gr[p.H + h * nh + lane - 1]);
 }
 /* the scan itself: a block a head's GR rows of the state (they are independent of each other), a row's 128 columns
@@ -3058,7 +3066,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 res(bi > 0, pw, pr, B->rd_att, d->att_norm, PF.x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, sc);
                 if (B->mixer == 'M') {
                     gemm_b(PF.P, PF.x, d->qkvg, nt); gemm_b(PF.G, PF.x, d->gates, nt);
-                    GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps};
+                    GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
                     const int Cc = B->wq.O + B->wk.O + B->wv.O;
                     k_gdp_conv_b<<<(Cc + 255) / 256, 256, 0, D.st>>>(PF.P, d->qkvg.O, PF.Q, g, nt);
                     if (D.gdp2 && m->gdk == 128 && m->gdv == 64 && m->gnh == 3) {
@@ -3076,7 +3084,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         k_kvput_b<<<nt, 256, 0, D.st>>>((__half *)d->kc, (__half *)d->vc, PF.P, d->qkv.O, qd, kd, pos);
                         /* the rows with at most topk keys attend to all of them; past them (the DSA) a row its topk, groups of DSA_QB */
                         const int rs = d->ik8 && D.dmma ? std::max(0, std::min(nt, D.dsa_k - pos)) : nt;
-                        if (rs > 0) k_attn_tc<<<(rs + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, pos + 1, rs, scl, PF.Y);
+                        if (rs > 0) for (int h0 = 0; h0 < m->nh; h0 += 16) k_attn_tc<<<(rs + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P + (size_t)h0 * 256, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, pos + 1, rs, scl, PF.Y + (size_t)h0 * 256, m->nh * 256);
                         if (d->ik8) for (int r0 = 0; r0 < nt; r0 += DSA_QB) {
                             const int nr = std::min(DSA_QB, nt - r0);
                             const float *xr = PF.x + (size_t)r0 * Dm;
@@ -3094,15 +3102,18 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                             k_dsa_logits<<<dim3((T0 + nsr - 1 + 255) / 256, nsr), 256, 0, D.st>>>(D.ilg, m->ctx, D.iqv + (size_t)so * d->iq.O, d->iq.O, D.iwv + (size_t)so * D.dsa_nh, D.dsa_nh, d->ik8, d->iks, T0, D.dsa_nh);
                             k_dsa_select<<<nsr, 1024, 0, D.st>>>(D.ilg, m->ctx, T0, D.dsa_k, D.isel, D.dsa_k, D.insel);
                             static const int pnb = getenv("NC_DSA_PSPLIT") ? atoi(getenv("NC_DSA_PSPLIT")) : 1;   /* blocks a query: its partials few */
-                            k_attn_dmma<<<dim3(pnb, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
-                            k_attn_merge2<<<dim3(m->nh, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256, m->nh, 4 * pnb, m->nh * 256);
+                            for (int h0 = 0; h0 < m->nh; h0 += 16) {
+                            k_attn_dmma<<<dim3(pnb, nsr), 256, 0, D.st>>>(PF.P + (size_t)a * d->qkv.O + (size_t)h0 * 256, d->qkv.O, (const __half *)d->kc, (const __half *)d->vc, 0, 0, scl, D.dpart, D.dpmd, D.isel, D.dsa_k, D.insel);
+                            k_attn_merge2<<<dim3(16, 4, nsr), 64, 0, D.st>>>(D.dpart, D.dpmd, PF.Y + (size_t)a * m->nh * 256 + (size_t)h0 * 256, 16, 4 * pnb, m->nh * 256);
+                            }
                         }
                     } else {
                     k_kvput_b<<<nt, 256, 0, D.st>>>(d->kc, d->vc, PF.P, d->qkv.O, qd, kd, pos);
-                    if (D.attn_tc && m->nh == 16) k_attn_tc<<<(nt + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P, d->qkv.O, (const float *)d->kc, (const float *)d->vc, pos + 1, nt, scl, PF.Y);
-                    else {
-                        k_attn_part<<<dim3(1, nt), 256, 0, D.st>>>(PF.P, (const float *)d->kc, (const float *)d->vc, pos + 1, m->nh, scl, PF.apart, PF.apmd, 1, d->qkv.O);
-                        k_attn_merge<<<dim3(m->nh, nt), 256, 0, D.st>>>(PF.apart, PF.apmd, PF.Y, m->nh, 1);
+                    if (D.attn_tc && m->nh % 16 == 0) for (int h0 = 0; h0 < m->nh; h0 += 16) k_attn_tc<<<(nt + AQ_T - 1) / AQ_T, 256, ATC_SMEM, D.st>>>(PF.P + (size_t)h0 * 256, d->qkv.O, (const float *)d->kc, (const float *)d->vc, pos + 1, nt, scl, PF.Y + (size_t)h0 * 256, m->nh * 256);
+                    else for (int h0 = 0; h0 < m->nh; h0 += AT_H) {
+                        const int H = std::min(AT_H, m->nh - h0);
+                        k_attn_part<<<dim3(1, nt), 256, 0, D.st>>>(PF.P + (size_t)h0 * 256, (const float *)d->kc, (const float *)d->vc, pos + 1, H, scl, PF.apart, PF.apmd, 1, d->qkv.O);
+                        k_attn_merge2<<<dim3(H, 4, nt), 64, 0, D.st>>>(PF.apart, PF.apmd, PF.Y + (size_t)h0 * 256, H, 1, m->nh * 256);
                     }
                     }
                     gemm_b(U, PF.Y, d->wo, nt);
@@ -3115,7 +3126,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             if (B->ffn != 'E') continue;
             /* the routed experts over the super-chunk */
             gemm_b(PF.G, PF.sc, d->gate, ns);
-            k_route<<<ns, 512, 0, D.st>>>(PF.G, d->bias, PF.d_route, m->nexp, K, m->rscale);
+            k_route<<<ns, 512, 0, D.st>>>(PF.G, d->bias, PF.d_route, m->nexp, K, m->rscale, m->rb_logit);
             gemm_b(PF.lat, PF.sc, d->down, ns);
             { const int n32 = ns * m->lat / 32;
               if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.lat, n32 * 32, PF.lq, PF.ls, PF.lsum);
