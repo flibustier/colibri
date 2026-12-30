@@ -1099,7 +1099,7 @@ ifneq ($(EXE),)
 .PHONY: nemochonk
 nemochonk: nemochonk$(EXE)
 endif
-nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h
+nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_hostcache.h nemochonk_mma.cuh backend_gpu_compat.h
 	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
 libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
 	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@

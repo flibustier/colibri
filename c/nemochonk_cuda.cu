@@ -102,6 +102,8 @@ static struct {
 static void res_on(NcModel *m);
 static const float *g_hrow[4];   /* the last step's tokens' final states (the MTP head's input) */
 
+static void *dmalloc(size_t n);
+#include "nemochonk_hostcache.h"
 static void *dmalloc(size_t n) { void *p; CK(cudaMalloc(&p, n ? n : 4)); return p; }
 /* host to device through a pinned buffer: the file's mapping is not a source the driver takes */
 #define h2d(d, s, n) h2d_((d), (s), (n), __LINE__)
@@ -1567,7 +1569,8 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     D.slot_bytes = (size_t)m->einter * (m->lat / 2) + (size_t)m->einter * (m->lat / 32) + (size_t)m->lat * (m->einter / 2) + (size_t)m->lat * (m->einter / 32);
     D.slot_bytes = (D.slot_bytes + 255) & ~(size_t)255;
     size_t fr, tot; CK(cudaMemGetInfo(&fr, &tot));
-    size_t want = cache_gb > 0 ? (size_t)(cache_gb * (1ull << 30)) : (fr > (1ull << 30) ? fr - (1ull << 30) : 0);
+    size_t want = cache_gb > 0 ? (size_t)(cache_gb * (1ull << 30)) : 0;
+    if (!want) { const char *e = getenv("NC_CARD_FREE_GB"); const size_t keep = (size_t)((e ? atof(e) : 1.0) * (1ull << 30)); want = fr > keep ? fr - keep : 0; }
     if (want > fr) want = fr;
     int nmoe = 0; for (int i = 0; i < m->nb + (m->mtp ? 1 : 0); i++) nmoe += m->b[i].ffn == 'E';   /* (the MTP head's block too) */
     D.nslots = (int)(want / D.slot_bytes);
@@ -1579,6 +1582,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     D.nact = D.nslots;
     CK(cudaHostAlloc((void **)&D.stage, (size_t)KMAX * D.slot_bytes, 0));
     D.use = (uint32_t *)calloc((size_t)(m->nb + 1) * m->nexp, 4);
+    hc_init(m);
     fprintf(stderr, "nemochonk cuda: dense %.2f GB on the card, %d expert slots (%.1f GB, %.0f%% of %d)\n",
             (dense0 - fr) / 1e9, D.nslots, D.nslots * (double)D.slot_bytes / 1e9, 100.0 * D.nslots / (nmoe * m->nexp), nmoe * m->nexp);
     return 0;
@@ -1593,13 +1597,46 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int miss[KMAX], nm = 0, slot[KMAX];
     if (!D.same_step) D.clock++;   /* a verify step's tokens one clock: none takes another's slot */
+    int later[KMAX], nl = 0; unsigned leave = 0;
+    if (HC.on && HC_skip > 0 && wz) {   /* NC_HOST_SKIP: from the lightest pick up, those still on the drive, within the weight allowed */
+        double all = 0, out = 0; for (int k = 0; k < m->topk; k++) all += wz[k];
+        for (int k = m->topk - 1; k >= HC_skip; k--) if (d->slot_of[ids[k]] < 0 && !hc_ready(bi * m->nexp + ids[k])) { if (out + wz[k] > HC_skmax * all) break; out += wz[k]; leave |= 1u << k; }
+    }
     for (int k = 0; k < m->topk; k++) {
         int s = d->slot_of[ids[k]];
         if (s >= 0) { D.slot_used[s] = 1; D.hits++; }
+        else if (leave >> k & 1) { later[nl++] = bi * m->nexp + ids[k]; HC_nskip++; HC_wskip += wz[k]; HC_wall += wz[k]; HC_rank[k] += wz[k]; HC_npick++; wz[k] = 0.f; slot[k] = s; continue; }
         else if (D.tail_skip > 0 && k >= D.tail_skip && wz) { wz[k] = 0.f; D.skipped++; }   /* the route tail skip */
         else miss[nm++] = k;
-        slot[k] = s;
+        slot[k] = s; if (HC.on && wz) { HC_npick++; HC_wall += wz[k]; HC_rank[k] += wz[k]; }
     }
+    if (HC.on) {
+        if (!D.same_step) { HC.op++; HC.nscr = 0; if (bi == HC.first) hc_tick(); }
+        if (nl) hc_fetch(later, nl, HC.op, true);
+        for (int k = 0; k < m->topk; k++) { hc_touch(bi * m->nexp + ids[k], 1.0); if (slot[k] >= 0) D.slot_claim[slot[k]] = D.clock; }
+        int want[KMAX], up = 0, keep[KMAX], nk = 0; for (int i = 0; i < nm; i++) { want[i] = bi * m->nexp + ids[miss[i]]; HC.ram += hc_ready(want[i]); }
+        if (D.same_step && !HC.wbq.empty()) hc_settle(want, nm);
+        if (HC.check) for (int k = 0; k < m->topk; k++) if (slot[k] >= 0) hc_check_card(bi * m->nexp + ids[k], slot[k]);
+        hc_fetch(want, nm, HC.op); if (HC_det) for (int i = 0; i < nm; i++) hc_wait(want[i]);
+        const int most = (int)ceil(nm * D.gpu_share - 1e-9);
+        *ncpu = 0;
+        for (int i = 0; i < nm; i++) {   /* in RAM already: the card's share, to stay if it outscores one there, else from a scratch slot */
+            const int k = miss[i], ky = want[i]; int s = -1;
+            if (up < most && (hc_ready(ky) || D.next_free < D.nact)) {
+                s = hc_card_victim(HC.score[ky] / 1.2);
+                if (s >= 0) {
+                    if (D.slot_layer[s] >= 0) {
+                        const int vk = D.slot_layer[s] * m->nexp + D.slot_exp[s]; D.b[D.slot_layer[s]].slot_of[D.slot_exp[s]] = -1;
+                        if (!D.same_step) { const int r = hc_writeback(vk); if (r >= 0) HC.wbq.push_back({r, s}); }
+                    }
+                    D.slot_layer[s] = bi; D.slot_exp[s] = ids[k]; D.slot_used[s] = 1; D.slot_claim[s] = D.clock; d->slot_of[ids[k]] = s; HC.prom++;
+                } else if (HC.nscr < KMAX) { s = D.nslots + HC.nscr++; HC.scr++; }
+            }
+            if (s >= 0) { slot[k] = s; keep[nk++] = k; up++; } else on_cpu[(*ncpu)++] = k;
+        }
+        D.misses += nm; D.cpu_n += *ncpu; nm = nk; for (int i = 0; i < nk; i++) miss[i] = keep[i];
+        D.misses -= nm;
+    } else {
     const double share = D.free_all && D.next_free < D.nact ? 1.0 : D.gpu_share;
     const int ngpu_miss = nm ? (int)ceil(nm * share - 1e-9) : 0;
     *ncpu = 0;
@@ -1620,6 +1657,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         if (D.slot_layer[best] >= 0) D.b[D.slot_layer[best]].slot_of[D.slot_exp[best]] = -1;
         const int k = miss[i]; D.slot_layer[best] = bi; D.slot_exp[best] = ids[k]; D.slot_used[best] = 1; D.slot_claim[best] = D.clock;
         d->slot_of[ids[k]] = best; slot[k] = best;
+    }
     }
     D.misses += nm;
     if (nhit) {   /* the staging the caller's, after it launched the hits: the hits first in p */
@@ -1650,10 +1688,15 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
 static void stage_misses(NcModel *m, int bi, const int *ids, const int *miss, const int *slot, int nm, cudaStream_t cst) {
     Block *B = &m->b[bi];
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
+    if (HC.on) hc_flush(cst);
     if (nm && D.stage_pipe) {   /* a miss at a time, its pieces over every thread, its upload while the next is staged */
         const size_t CH = (size_t)256 << 10;
         for (int i = 0; i < nm; i++) {
             const Expert *X = &B->ex[ids[miss[i]]]; uint8_t *st = D.stage + (size_t)i * D.slot_bytes;
+            if (HC.on) {
+                const int ky = bi * m->nexp + ids[miss[i]]; hc_wait(ky); if (HC.check) hc_check(ky, X->w1);
+                if (HC.of[ky] >= 0 && HC.of[ky] < HC.npin) { CK(cudaMemcpyAsync(D.slots + (size_t)slot[miss[i]] * D.slot_bytes, X->w1, D.slot_bytes, cudaMemcpyHostToDevice, cst)); continue; }
+            }
             const uint8_t *src[4] = {X->w1, X->s1, X->w2, X->s2}; const size_t off[5] = {0, s1o, w2o, s2o, s2o + (size_t)m->lat * (m->einter / 32)};
             int nc[4], tot = 0; for (int q = 0; q < 4; q++) { nc[q] = (int)((off[q + 1] - off[q] + CH - 1) / CH); tot += nc[q]; }
             #pragma omp parallel for schedule(dynamic, 1)
@@ -1878,7 +1921,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             gemv(D.lat, D.sc, d->down, EP_STORE, D.q8 == 2 ? D.d_lat : nullptr);
             if (D.q8 != 2) CK(cudaMemcpyAsync(D.h_lat, D.lat, (size_t)m->lat * 4, cudaMemcpyDeviceToHost, D.st));
             CK(cudaStreamSynchronize(D.st));
-        } else CK(cudaEventSynchronize(D.rt_ev));   /* the picks and the latent; the mixer and the shared expert still run */
+        } else { const double t = hc_now(); CK(cudaEventSynchronize(D.rt_ev)); HC.tr += hc_now() - t; }   /* the picks and the latent; the mixer and the shared expert still run */
         int ids[KMAX]; TailW tw; for (int k = 0; k < m->topk; k++) { ids[k] = ((volatile int *)D.route)[k]; tw.w[k] = ((volatile float *)D.route)[KMAX + k]; }
         ExP p; int on_cpu[KMAX], ncpu = 0;
         for (int k = 0; k < m->topk; k++) D.use[(size_t)bi * m->nexp + ids[k]]++;
@@ -1897,7 +1940,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             if (dnm) {
                 /* early: the card may still run the previous block's experts, whose slots this step may take */
                 if (early) CK(cudaStreamWaitEvent(D.cp, D.moe_ev, 0));
-                stage_misses(m, bi, ids, dmiss, dslot, dnm, D.cp);
+                { const double t = hc_now(); stage_misses(m, bi, ids, dmiss, dslot, dnm, D.cp); HC.ts += hc_now() - t; }
                 CK(cudaEventRecord(D.cp_ev, D.cp)); CK(cudaStreamWaitEvent(D.st, D.cp_ev, 0));
                 run(nhit, ng);
             }
@@ -1914,8 +1957,11 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             }
         }
         if (ncpu) {   /* while the card runs its picks and copies */
-            for (int i = 0; i < ncpu; i++) nc_cpu_expert(m, &B->ex[ids[on_cpu[i]]], D.h_lat, D.h_O + (size_t)i * m->lat);
+            const double t = hc_now(), w = HC.tw;
+            if (HC.on) std::stable_partition(on_cpu, on_cpu + ncpu, [&](int k) { return hc_ready(bi * m->nexp + ids[k]); });
+            for (int i = 0; i < ncpu; i++) hc_wait(bi * m->nexp + ids[on_cpu[i]]), (void)(HC.check ? hc_check(bi * m->nexp + ids[on_cpu[i]], B->ex[ids[on_cpu[i]]].w1) : (void)0), nc_cpu_expert(m, &B->ex[ids[on_cpu[i]]], D.h_lat, D.h_O + (size_t)i * m->lat);
             for (int i = 0; i < ncpu; i++) CK(cudaMemcpyAsync(D.O + (size_t)on_cpu[i] * m->lat, D.h_O + (size_t)i * m->lat, (size_t)m->lat * 4, cudaMemcpyHostToDevice, D.st));
+            HC.tc += hc_now() - t - (HC.tw - w);
         }
         k_ex_tail<<<1, 768, 0, D.st>>>(D.O, tw, d->renorm, D.lat2, m->lat, m->topk, m->eps);
         gemv(D.U, D.lat2, d->up, EP_ADD);
@@ -2101,7 +2147,7 @@ static void experts_step(NcModel *m, int bi, int T) {
     for (int t = 0; t < T; t++) {
         TokE &e = E[t]; TokB &tb = TB[t];
         if (e.ncpu) {
-            for (int i = 0; i < e.ncpu; i++) nc_cpu_expert(m, &B->ex[e.ids[e.on_cpu[i]]], tb.h_lat, tb.h_O + (size_t)i * m->lat);
+            for (int i = 0; i < e.ncpu; i++) hc_wait(bi * m->nexp + e.ids[e.on_cpu[i]]), nc_cpu_expert(m, &B->ex[e.ids[e.on_cpu[i]]], tb.h_lat, tb.h_O + (size_t)i * m->lat);
             for (int i = 0; i < e.ncpu; i++) CK(cudaMemcpyAsync(tb.O + (size_t)e.on_cpu[i] * m->lat, tb.h_O + (size_t)i * m->lat, (size_t)m->lat * 4, cudaMemcpyHostToDevice, D.st));
         }
         k_ex_tail<<<1, 768, 0, D.st>>>(tb.O, e.tw, d->renorm, tb.lat2, m->lat, m->topk, m->eps);
@@ -2251,7 +2297,8 @@ extern "C" int nc_cuda_mtp(NcModel *m, const int *toks, int T, int pos0) {
 /* the recurrent state (the GDP layers' states and conv histories; the K/V caches are by position): op 0 to zero
  * (a new conversation), 1 kept aside (a checkpoint: the server's turn that may be re-sent), 2 back from it */
 extern "C" void nc_cuda_state(NcModel *m, int op) {
-    static float **keep = nullptr;
+    static float **keeps[2] = {nullptr, nullptr};   /* the last prompt's end (ops 1, 2), the pinned prefix (3, 4) */
+    float **&keep = keeps[op >= 3]; if (op >= 3) op -= 2;
     CK(cudaStreamSynchronize(D.st));
     if (op == 1 && !keep) keep = (float **)calloc((size_t)m->nb * 4, sizeof(float *));
     for (int i = 0; i < m->nb; i++) {
@@ -2267,6 +2314,26 @@ extern "C" void nc_cuda_state(NcModel *m, int op) {
     }
     CK(cudaStreamSynchronize(D.st));
     g_vw_n = 0;
+}
+
+extern "C" int nc_cuda_cache(NcModel *m, int bi, NcCache out[4]) {
+    const Block *B = &m->b[bi]; DBlock *d = &D.b[bi];
+    CK(cudaStreamSynchronize(D.st));
+    if (B->mixer == 'M') {
+        out[0] = {d->st, (size_t)m->gH * m->gdv * m->gdk * 4}; out[1] = {d->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = {d->hk, (size_t)B->wk.O * 3 * 4}; out[3] = {d->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    const size_t e = D.kv16 ? 2 : 4;
+    out[0] = {d->kc, B->wk.O * e}; out[1] = {d->vc, B->wv.O * e};
+    if (!d->ik8) return 2;
+    out[2] = {d->ik8, 128}; out[3] = {d->iks, 4};
+    return 4;
+}
+extern "C" void nc_cuda_cache_copy(void *host, void *cache, size_t n, int out) {   /* on the engine's stream, as nc_cuda_state */
+    if (out) CK(cudaMemcpyAsync(host, cache, n, cudaMemcpyDeviceToHost, D.st));
+    else CK(cudaMemcpyAsync(cache, host, n, cudaMemcpyHostToDevice, D.st));
+    CK(cudaStreamSynchronize(D.st));
 }
 
 extern "C" void nc_cuda_keep(NcModel *m, int n) {
@@ -2817,7 +2884,8 @@ __global__ void k_ex_tail_b(const float *O, const float *route, const float *nw,
     __shared__ float red[32];
     const int t = blockIdx.x; const float *w = route + (size_t)t * 2 * KMAX + KMAX; const float *Ot = O + (size_t)t * K * L; float *l2 = lat2 + (size_t)t * L;
     float ss = 0.f;
-    for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) a += w[k] * Ot[(size_t)k * L + d]; l2[d] = a; ss += a * a; }
+    for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) { const float v = w[k]; if (v != 0.f) a += v * Ot[(size_t)k * L + d]; }   /* a pick left out (NC_HOST_SKIP): its row was never written */
+        l2[d] = a; ss += a * a; }
     ss = wsum(ss); if (!(threadIdx.x & 31)) red[threadIdx.x >> 5] = ss; __syncthreads();
     if (threadIdx.x < 32) { float tt = threadIdx.x < (blockDim.x >> 5) ? red[threadIdx.x] : 0.f; tt = wsum(tt); if (!threadIdx.x) red[0] = rsqrtf(tt / L + eps); }
     __syncthreads();
@@ -2887,6 +2955,25 @@ static void gemm_b(float *y, const float *x, const DMat &m, int nt, int ep = EP_
 }
 
 /* the prompt's tokens toks[0..n) from position m->pos; the logits are the caller's next step's */
+/* n experts to the ring's bank from position p0: one whose copy in RAM is pinned goes from there (kept to the next layer,
+ * when the card has read it), the others through the stage, side by side ones in one copy */
+static void pf_upload(NcModel *m, int bi, int bk, const int *es, int n, int p0) {
+    const Block *B = &m->b[bi]; const size_t sb = D.slot_bytes, s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
+    static const int direct = getenv("NC_HOST_DIRECT") ? atoi(getenv("NC_HOST_DIRECT")) : 1;
+    std::vector<char> own((size_t)n, 0); uint8_t *st0 = PF.stage + (size_t)bk * PF.R * sb, *rg = PF.ring + (size_t)bk * PF.R * sb;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < n; i++) {
+        const int k = bi * m->nexp + es[i]; hc_wait(k); if (HC.check) hc_check(k, B->ex[es[i]].w1);
+        if (direct && hc_pinned(k) && HC.run >= sb) { own[i] = 1; continue; }
+        const Expert *X = &B->ex[es[i]]; uint8_t *st = st0 + (size_t)(p0 + i) * sb;
+        memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
+    }
+    for (int i = 0; i < n;) {
+        if (own[i]) { const int s = HC.of[bi * m->nexp + es[i]]; HC.hold[s] = std::max(HC.hold[s], HC.op + 1); CK(cudaMemcpyAsync(rg + (size_t)(p0 + i) * sb, hc_data(s), sb, cudaMemcpyHostToDevice, PF.cp)); i++; continue; }
+        int j = i; while (j < n && !own[j]) j++;
+        CK(cudaMemcpyAsync(rg + (size_t)(p0 + i) * sb, st0 + (size_t)(p0 + i) * sb, (size_t)(j - i) * sb, cudaMemcpyHostToDevice, PF.cp)); i = j;
+    }
+}
 extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     const int Dm = m->dim, K = m->topk;
     if (!PF.C) {
@@ -2905,7 +2992,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         for (int i = 0; i < 2; i++) { CK(cudaEventCreateWithFlags(&PF.up[i], cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&PF.used[i], cudaEventDisableTiming)); }
         /* NC_PF_CPU_ROWS (12): a missing expert of at most that many rows computed by the CPU while the ring's uploads run (it
          * reads the 3.4 MB the staging would), not staged and uploaded; 0 off */
-        e = getenv("NC_PF_CPU_ROWS"); PF.cpu_rows = e ? atoi(e) : 12; if (PF.cpu_rows < 0) PF.cpu_rows = 0; if (PF.cpu_rows > 16) PF.cpu_rows = 16;
+        e = getenv("NC_PF_CPU_ROWS"); PF.cpu_rows = e ? atoi(e) : HC.on ? 0 : 12;   /* (the RAM cache: the card takes them faster than the CPU works) */ if (PF.cpu_rows < 0) PF.cpu_rows = 0; if (PF.cpu_rows > 16) PF.cpu_rows = 16;
         if (PF.cpu_rows) {
             const size_t cr = (size_t)m->nexp * PF.cpu_rows;
             CK(cudaHostAlloc((void **)&PF.h_cin, cr * m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_cin, PF.h_cin, 0));
@@ -2936,6 +3023,11 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     PF.wslots = (int)((need + D.slot_bytes - 1) / D.slot_bytes);
     if (PF.wslots > D.nslots - m->topk) { fprintf(stderr, "nemochonk cuda: no room for the prefill's %.0f MB, a token at a time\n", need / 1e6); return; }
     D.nact = D.nslots - PF.wslots; D.res = 0;
+    if (HC.on) {
+        HC.op++; CK(cudaStreamSynchronize(D.st));
+        for (int s = D.nact; s < D.nslots; s++) if (D.slot_layer[s] >= 0) { const int r = hc_writeback(D.slot_layer[s] * m->nexp + D.slot_exp[s]); if (r >= 0) HC.wbq.push_back({r, s}); }
+        hc_flush(D.st); CK(cudaStreamSynchronize(D.st));
+    }
     for (int s = D.nact; s < D.nslots; s++) { if (D.slot_layer[s] >= 0) D.b[D.slot_layer[s]].slot_of[D.slot_exp[s]] = -1; D.slot_layer[s] = -1; D.slot_used[s] = 0; }
     if (D.hand >= D.nact) D.hand = 0;
     if (D.next_free > D.nact) D.next_free = D.nact;
@@ -3031,26 +3123,33 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             /* the ring ahead: a long prompt picks nearly every expert of a layer, so the missing
              * ones the history picks most are staged and uploaded into both banks while the card still runs the mixer
              * and the router; after the routing the picked ones among them go first, the rest the ring's usual way */
-            const int bankA = PF.bank;
+            const int bankA = PF.bank; static const int hc_full = getenv("NC_HOST_FULL") ? atoi(getenv("NC_HOST_FULL")) : 24;
+            if (HC.on) {
+                HC.op++; if (bi == HC.first) hc_tick();
+                if ((size_t)ns * K >= (size_t)hc_full * m->nexp) {   /* nearly every expert will be picked: this layer's and the next one's reads started now */
+                    HC.scan = bi; HC.low[0].at = HC.low[1].at = -1;
+                    int nx = bi + 1; while (nx < m->nb && m->b[nx].ffn != 'E') nx++;
+                    for (int q = 0; q < 2; q++) { const int b2 = q ? nx : bi; if (b2 >= m->nb) break;
+                        std::vector<int> w; for (int e = 0; e < m->nexp; e++) if (D.b[b2].slot_of[e] < 0) w.push_back(b2 * m->nexp + e);
+                        const uint32_t *u = D.use; std::stable_sort(w.begin(), w.end(), [&](int a, int b) { return u[a] > u[b]; });
+                        hc_fetch(w.data(), (int)w.size(), HC.op + q); }
+                }
+            }
             std::vector<int> pre_e[2]; std::vector<int> pre_at((size_t)m->nexp, -1);   /* fill * R + position */
             if (D.pf_ahead && (size_t)ns * K >= (size_t)D.pf_ahead * m->nexp) {
                 std::vector<int> cand;
-                for (int e = 0; e < m->nexp; e++) if (d->slot_of[e] < 0) cand.push_back(e);
+                const bool all = !HC.on || (size_t)ns * K >= (size_t)hc_full * m->nexp;   /* a shorter prompt: only what RAM has is staged on a guess */
+                for (int e = 0; e < m->nexp; e++) if (d->slot_of[e] < 0 && (all || hc_ready(bi * m->nexp + e))) { cand.push_back(e); if (HC.on && HC.of[bi * m->nexp + e] >= 0) HC.hold[HC.of[bi * m->nexp + e]] = std::max(HC.hold[HC.of[bi * m->nexp + e]], HC.op); }
                 const uint32_t *u = D.use + (size_t)bi * m->nexp;
                 std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return u[a] > u[b]; });
                 for (int f = 0; f < 2 && (size_t)f * PF.R < cand.size(); f++) {
                     const int bk = bankA ^ f, c0 = f * PF.R, c1 = std::min((int)cand.size(), c0 + PF.R);
                     { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }
                     const double a = pf_now();
-                    #pragma omp parallel for schedule(dynamic, 1)
-                    for (int i = c0; i < c1; i++) {
-                        const Expert *X = &B->ex[cand[i]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + (i - c0)) * D.slot_bytes;
-                        memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
-                    }
+                    CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));
+                    pf_upload(m, bi, bk, cand.data() + c0, c1 - c0, 0);
                     PF.t_copy += pf_now() - a;
                     for (int i = c0; i < c1; i++) { pre_e[f].push_back(cand[i]); pre_at[cand[i]] = f * PF.R + i - c0; }
-                    CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));
-                    CK(cudaMemcpyAsync(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, (size_t)(c1 - c0) * D.slot_bytes, cudaMemcpyHostToDevice, PF.cp));
                     CK(cudaEventRecord(PF.up[bk], PF.cp));
                     PF.ahead += c1 - c0;
                 }
@@ -3062,6 +3161,27 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) {
                 const int e = ((volatile int *)PF.h_route)[t * 2 * KMAX + k];
                 by[e].push_back(t * K + k); D.use[(size_t)bi * m->nexp + e]++;
+            }
+            std::vector<int> later;
+            if (HC.on && HC_skip > 0 && ns <= HC_skrows) {   /* NC_HOST_SKIP, a few tokens: an expert still on the drive that every row picks in its tail, within each row's weight */
+                volatile float *rw = PF.h_route; std::vector<double> all((size_t)ns, 0.), out((size_t)ns, 0.); std::vector<std::pair<double, int>> c;
+                for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) all[t] += rw[t * 2 * KMAX + KMAX + k];
+                for (int e = 0; e < m->nexp; e++) if (!by[e].empty()) {
+                    double w = 0; bool tail = true; for (int r : by[e]) { w += rw[r / K * 2 * KMAX + KMAX + r % K]; tail &= r % K >= HC_skip; HC_rank[r % K] += rw[r / K * 2 * KMAX + KMAX + r % K]; }
+                    HC_npick += (long long)by[e].size(); HC_wall += w; if (tail && d->slot_of[e] < 0 && pre_at[e] < 0 && !hc_ready(bi * m->nexp + e)) c.push_back({w, e}); }
+                std::sort(c.begin(), c.end());
+                for (auto &x : c) {
+                    bool fits = true; for (int r : by[x.second]) fits &= out[r / K] + rw[r / K * 2 * KMAX + KMAX + r % K] <= HC_skmax * all[r / K];
+                    if (!fits) continue;
+                    for (int r : by[x.second]) { volatile float &w = rw[r / K * 2 * KMAX + KMAX + r % K]; out[r / K] += w; w = 0.f; HC_nskip++; }
+                    HC_wskip += x.first; hc_touch(bi * m->nexp + x.second, ns > 16 ? std::min(1.0, 0.02 * (double)by[x.second].size()) : 1.0); by[x.second].clear(); later.push_back(bi * m->nexp + x.second);
+                }
+            }
+            std::vector<char> late((size_t)m->nexp, 0);   /* still being read: after the ones in RAM */
+            if (HC.on) {
+                std::vector<int> w; for (int e = 0; e < m->nexp; e++) if (!by[e].empty()) { hc_touch(bi * m->nexp + e, ns > 16 ? std::min(1.0, 0.02 * (double)by[e].size()) : 1.0); if (d->slot_of[e] < 0) { w.push_back(bi * m->nexp + e); HC.ram += hc_ready(w.back()); } }
+                hc_fetch(w.data(), (int)w.size(), HC.op); for (int k : w) late[k % m->nexp] = !HC_det && !hc_ready(k);
+                if (!later.empty()) hc_fetch(later.data(), (int)later.size(), HC.op, true);
             }
             /* the groups: the resident experts first, then the missing ones a fill of the ring at a time (fills 0 and 1
              * the ones staged ahead, both banks; 2 on the ones left, R a fill, the banks in turn) */
@@ -3083,6 +3203,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 if (!gathered) { CK(cudaEventSynchronize(PF.gath)); gathered = true; }
                 const double a = pf_now();
                 const int e = ce[ci], b0 = cbeg[ci], nrw = cbeg[ci + 1] - b0;
+                hc_wait(bi * m->nexp + e);
                 nc_cpu_expert_rows(m, &B->ex[e], PF.h_cin + (size_t)b0 * m->lat, nrw, PF.h_cout + (size_t)b0 * m->lat);
                 ci++; PF.t_cpu += pf_now() - a;
             };
@@ -3091,7 +3212,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] >= 0) { ge.push_back(e); fill_of.push_back(-1); pos_of.push_back(-1); D.slot_used[d->slot_of[e]] = 1; nres++; }
             for (int f = 0; f < 2; f++) for (size_t i = 0; i < pre_e[f].size(); i++) if (!by[pre_e[f][i]].empty()) { ge.push_back(pre_e[f][i]); fill_of.push_back(f); pos_of.push_back((int)i); }
             int nrest = 0;
-            for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0 && !on_cpu[e]) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
+            for (int pass = 0; pass < (HC.on ? 2 : 1); pass++) for (int e = 0; e < m->nexp; e++) if (!by[e].empty() && d->slot_of[e] < 0 && pre_at[e] < 0 && !on_cpu[e] && (!HC.on || late[e] == pass)) { ge.push_back(e); fill_of.push_back(2 + nrest / PF.R); pos_of.push_back(nrest % PF.R); nrest++; }
             const int nfill = 2 + (nrest + PF.R - 1) / PF.R;
             auto fbank = [&](int f) { return bankA ^ (f & 1); };
             PF.bank = bankA ^ (nfill & 1);
@@ -3140,14 +3261,9 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                         cudaGetLastError();
                         { const double a = pf_now(); CK(cudaEventSynchronize(PF.up[bk])); PF.t_wait += pf_now() - a; }   /* the stage's last upload done */
                         const double a = pf_now();
-                        #pragma omp parallel for schedule(dynamic, 1)
-                        for (int g = g0; g < ge1; g++) {
-                            const Expert *X = &B->ex[ge[g]]; uint8_t *st = PF.stage + ((size_t)bk * PF.R + pos_of[g]) * D.slot_bytes;
-                            memcpy(st, X->w1, s1o); memcpy(st + s1o, X->s1, w2o - s1o); memcpy(st + w2o, X->w2, s2o - w2o); memcpy(st + s2o, X->s2, (size_t)m->lat * (m->einter / 32));
-                        }
-                        PF.t_copy += pf_now() - a;
                         CK(cudaStreamWaitEvent(PF.cp, PF.used[bk], 0));   /* the products that read this ring before */
-                        CK(cudaMemcpyAsync(PF.ring + (size_t)bk * PF.R * D.slot_bytes, PF.stage + (size_t)bk * PF.R * D.slot_bytes, (size_t)(ge1 - g0) * D.slot_bytes, cudaMemcpyHostToDevice, PF.cp));
+                        pf_upload(m, bi, bk, ge.data() + g0, ge1 - g0, pos_of[g0]);
+                        PF.t_copy += pf_now() - a;
                         CK(cudaEventRecord(PF.up[bk], PF.cp));
                     }
                     CK(cudaStreamWaitEvent(D.st, PF.up[bk], 0));
@@ -3180,6 +3296,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     }
     CK(cudaStreamSynchronize(D.st));
     D.nact = D.nslots;   /* the borrowed slots back, empty: the hand takes them in its turn */
+    if (HC.on) { HC.scan = -1; hc_refill(); }
     if (D.res_want) res_on(m);   /* every expert resident: the borrowed ones back now */
     if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed, %lld groups resident, %lld through the ring (%lld staged ahead, %lld few-row ones on the CPU in %.2f s); host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
                                      PF.wslots, PF.hits, PF.ring_n, PF.ahead, PF.cpu_ex, PF.t_cpu, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
@@ -3234,6 +3351,19 @@ extern "C" void nc_cuda_warm(NcModel *m, const char *path) {
     for (size_t i = 0; i < n; i++) if ((every || D.use[i]) && m->b[i / m->nexp].ffn == 'E') all.push_back({D.use[i], (int)i});
     std::sort(all.begin(), all.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
     if ((int)all.size() > D.nslots) all.resize(D.nslots);
+    if (HC.on && !every) {   /* the most used to the card through RAM, the next ones to RAM behind the requests */
+        std::vector<std::pair<uint32_t, int>> al; double tot = 1;
+        for (size_t i = 0; i < n; i++) if (D.use[i] && m->b[i / m->nexp].ffn == 'E') { al.push_back({D.use[i], (int)i}); tot += D.use[i]; }
+        std::sort(al.begin(), al.end(), [](const std::pair<uint32_t, int> &a, const std::pair<uint32_t, int> &b) { return a.first > b.first; });
+        for (auto &x : al) HC.score[x.second] = 0.5 * x.first / tot * m->topk * nmoe;
+        const double t0 = pf_now(); std::vector<int> ks; for (auto &x : al) ks.push_back(x.second);
+        const int nv = std::min((int)ks.size(), std::min(D.nslots, HC.n));
+        hc_fetch(ks.data(), nv, 0); for (int i = 0; i < nv; i++) hc_wait(ks[i]);
+        hc_refill();
+        if ((int)ks.size() > nv) hc_fetch(ks.data() + nv, std::min((int)ks.size() - nv, HC.n), 0, true);
+        fprintf(stderr, "nemochonk hostcache: warm start, %d experts on the card in %.1f s, the next ones read behind\n", nv, pf_now() - t0);
+        return;
+    }
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     const double t0 = pf_now();
     for (size_t b0 = 0; b0 < all.size(); b0 += KMAX) {
@@ -3358,6 +3488,15 @@ extern "C" void nc_cuda_vis_free(void) {
 }
 
 extern "C" void nc_cuda_save_usage(NcModel *m, const char *path) {
+    if (HC.on) {
+        static long long h0, m0, c0, r0, s0, w0, x0, p0, b0;
+        const long long b = HC.rbytes, all = D.hits - h0 + D.misses - m0;
+        fprintf(stderr, "nemochonk hostcache: card %.1f%% of %lld picks, CPU %lld; RAM %lld, SSD %lld (%.2f GB); promoted %lld, scratch %lld, back to RAM %lld%s\n",
+                all ? 100.0 * (D.hits - h0) / all : 0.0, all, D.cpu_n - c0, HC.ram - r0, HC.ssd - s0, (b - b0) / 1e9, HC.prom - p0, HC.scr - x0, HC.wb - w0, HC.check ? (HC.nbad ? ", CHECK: BAD EXPERTS" : ", check: all good") : "");
+        fprintf(stderr, "nemochonk hostcache: decode: the card's picks %.2f s, SSD %.2f s (%lld waits), CPU products %.2f s, staging %.2f s\n", HC.tr, HC.tw, HC.nw, HC.tc, HC.ts); HC.tr = HC.tw = HC.tc = HC.ts = 0; HC.nw = 0;
+        if (HC.check) fprintf(stderr, "nemochonk hostcache: %lld checked, %lld bad\n", HC.nchk, HC.nbad);
+        h0 = D.hits; m0 = D.misses; c0 = D.cpu_n; r0 = HC.ram; s0 = HC.ssd; w0 = HC.wb; x0 = HC.scr; p0 = HC.prom; b0 = b;
+    }
     char tmp[1100]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE *f = fopen(tmp, "wb");
     if (!f) return;
@@ -3384,6 +3523,7 @@ extern "C" NC_EXPORT int nc_gpu_open(int abi, const NcHost *host, NcGpu *gpu) {
     gpu->keep = nc_cuda_keep; gpu->mtp = nc_cuda_mtp; gpu->state = nc_cuda_state; gpu->prefill = nc_cuda_prefill;
     gpu->warm = nc_cuda_warm; gpu->save_usage = nc_cuda_save_usage;
     gpu->vis_mm = nc_cuda_vis_mm; gpu->vis_attn = nc_cuda_vis_attn; gpu->vis_free = nc_cuda_vis_free;
+    gpu->cache = nc_cuda_cache; gpu->cache_copy = nc_cuda_cache_copy;
     return 1;
 }
 #endif

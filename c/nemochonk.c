@@ -100,6 +100,8 @@ static int nc_gpu_load(void) {
 #define nc_cuda_vis_mm(...) g_gpu.vis_mm(__VA_ARGS__)
 #define nc_cuda_vis_attn g_gpu.vis_attn
 #define nc_cuda_vis_free(...) g_gpu.vis_free(__VA_ARGS__)
+#define nc_cuda_cache(...) g_gpu.cache(__VA_ARGS__)
+#define nc_cuda_cache_copy(...) g_gpu.cache_copy(__VA_ARGS__)
 #endif
 
 static NcModel M;
@@ -173,6 +175,8 @@ static void load(const char *dir) {
         if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
         g_base[f] = (uint8_t *)d;
     }
+    M.nfile = g_S.nfd; M.ffd = xz(sizeof(int) * (size_t)g_S.nfd); M.fbase = xz(sizeof(uint8_t *) * (size_t)g_S.nfd); M.fsize = xz(sizeof(size_t) * (size_t)g_S.nfd);
+    for (int f = 0; f < g_S.nfd; f++) { M.ffd[f] = g_S.fds[f]; M.fbase[f] = g_base[f]; M.fsize[f] = (size_t)g_S.sizes[f]; }
     M.b = xz(sizeof(Block) * (strlen(pat) + 1));   /* (+1: the MTP head's block) */
     for (int i = 0; pat[i]; i++) {
         char c = pat[i];
@@ -657,7 +661,7 @@ static int chat_run(const char *path, Tok *T, int cuda, int ngen) {
         const double t0 = now();
         int i0 = 0;
 #ifdef NC_CUDA
-        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { nc_cuda_prefill(&M, nw, k - 1); i0 = k - 1; } }
+        { const char *ev = getenv("NC_PREFILL"); if (cuda && k > 8 && (!ev || atoi(ev))) { const int p0 = M.pos; nc_cuda_prefill(&M, nw, k - 1); i0 = M.pos - p0; } }   /* (what it read: nothing without room for its workspace) */
 #endif
         for (int i = i0; i < k; i++) step(cuda, nw[i], lg, 1, best, bv);
         n += k;
@@ -709,6 +713,170 @@ static void state_op(int cuda, int op) {
 #endif
     (void)cuda; state_cpu(op);
 }
+/* ---- the prefix store (prefix_store.h): the prompts read, kept by content for any later request. The slot goes on
+ * from what it holds or from the last prompt's end; a new conversation on the same system prompt, or one that comes
+ * back after another took the slot, read its whole prompt again. The attention blocks' rows (K, V, the indexer's
+ * keys) are kept in blocks of tokens every prompt that starts with them shares; a checkpoint holds the GDP blocks'
+ * states and conv histories, which cannot be wound back: where a prompt's messages start, and where a conversation
+ * stood when another takes the slot. The rows go between the store and where the backend keeps them, in its own
+ * format. Text only: a picture's rows are not its ids'. ---- */
+static int g_ps_cuda;
+static void nc_ps_copy(void *buf, void *a, size_t n, int out) {
+#ifdef NC_CUDA
+    if (g_ps_cuda) { nc_cuda_cache_copy(buf, a, n, out); return; }
+#endif
+    memcpy(out ? buf : a, out ? a : buf, n);
+}
+#define COLI_PS_COPY(buf, a, len, out) nc_ps_copy(buf, a, len, out)
+#include "prefix_store.h"
+static ColiPrefixStore g_ps;
+static int nc_ps_cache(int bi, NcCache out[4]) {   /* as nc_cuda_cache, for the CPU's blocks */
+#ifdef NC_CUDA
+    if (g_ps_cuda) return nc_cuda_cache(&M, bi, out);
+#endif
+    const Block *B = &M.b[bi];
+    if (B->mixer == 'M') {
+        out[0] = (NcCache){B->st, (size_t)M.gH * M.gdv * M.gdk * 4}; out[1] = (NcCache){B->hq, (size_t)B->wq.O * 3 * 4};
+        out[2] = (NcCache){B->hk, (size_t)B->wk.O * 3 * 4}; out[3] = (NcCache){B->hv, (size_t)B->wv.O * 3 * 4};
+        return 4;
+    }
+    out[0] = (NcCache){B->kc, (size_t)B->wk.O * 4}; out[1] = (NcCache){B->vc, (size_t)B->wv.O * 4};
+    if (!B->ik8) return 2;
+    out[2] = (NcCache){B->ik8, (size_t)M.dsa_hd * 4}; out[3] = (NcCache){B->iks, 4};
+    return 4;
+}
+static int nc_ps_parts(ColiPsPart *parts) {   /* the attention blocks' rows; parts[4 * M.nb] */
+    int n = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer == 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) parts[n++] = (ColiPsPart){c[j].base, c[j].row, M.ctx, 1, 0, 1};
+    }
+    return n;
+}
+static size_t nc_ps_state(char *st, int out) {   /* the GDP blocks' states one after the other to st (out) or back; their bytes */
+    size_t b = 0; NcCache c[4];
+    for (int bi = 0; bi < M.nb; bi++) {
+        if (M.b[bi].mixer != 'M') continue;
+        const int k = nc_ps_cache(bi, c);
+        for (int j = 0; j < k; j++) { if (st) nc_ps_copy(st + b, c[j].base, c[j].row, out); b += c[j].row; }
+    }
+    return b;
+}
+static int nc_ps_save(const int *ids, int P) {   /* ids[0, P) as the state holds them now; 1 when kept */
+    if (!g_ps.on || P < g_ps.B) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    const size_t sb = nc_ps_state(NULL, 1);
+    char *st = malloc(sb); int ok = 0;
+    if (st) { nc_ps_state(st, 1); ok = coli_ps_save(&g_ps, ids, P, parts, np, st, sb, free, compat_mem_available_gb() * 1024.0); }
+    free(parts);
+    return ok;
+}
+/* another conversation takes the slot: this one kept where its last prompt ended and where it stands (a client that sends
+ * the reply back without its reasoning parts at the first), each when a block past what the store has of it */
+static void nc_ps_leave(const int *fed, int nfed, const int *ck, int nck, int kept) {
+    const int mid = nck - kept >= g_ps.B, end = nfed - (mid ? nck : kept) >= g_ps.B;
+    if (!g_ps.on) return;
+    if (end) nc_ps_save(fed, nfed);
+    if (mid) { state_op(g_ps_cuda, 2); nc_ps_save(ck, nck); }
+}
+/* the deepest prefix of ids[0, n) the store holds, when it reaches past the `held` positions the slot goes on from: its
+ * rows (those below `same` are in place) and its state put back. The positions now held; 0 when nothing */
+static int nc_ps_take(const int *ids, int n, int held, int same) {
+    if (!g_ps.on || n < 2) return 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts);
+    const int np = nc_ps_parts(parts);
+    ColiPsHit h; int P = 0;
+    if (coli_ps_layout(&g_ps, parts, np)) {
+        P = coli_ps_lookup(&g_ps, ids, n, n - 1, 1, &h);
+        if (P <= held + coli_ps_min_gain(&g_ps)) P = 0;
+        if (P) {
+            state_op(g_ps_cuda, 0);
+            nc_ps_state((char *)coli_ps_load_from(&g_ps, &h, parts, np, same), 0);
+            if (getenv("COLI_PREFIX_LOG"))
+                fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                        P, n, h.depth, g_ps.B, held);
+        }
+        coli_ps_hit_free(&h);
+    }
+    free(parts);
+    return P;
+}
+/* NC_PREFIX_DIR=dir: where a new conversation's system prompt ends, its checkpoint goes to a file too (written aside, then
+ * renamed), and a new server puts the files back in the store: the first request after a start reads only its question. A
+ * file is the model's, the build's and the layout's that wrote it, its bytes summed; any other is left alone. The 8 last
+ * used stay. */
+#include <dirent.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+typedef struct { char magic[8]; uint64_t id, rows, state, sum; int32_t P, np; } NcPdHead;
+static const char *g_pd; static uint64_t g_pd_id;
+static uint64_t nc_pd_sum(const void *p, size_t n, uint64_t h) {
+    const uint8_t *b = p; uint64_t v;
+    for (; n >= 8; n -= 8, b += 8) { memcpy(&v, b, 8); h = (h ^ v) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; n; n--, b++) h = (h ^ *b) * 0x100000001B3ull;
+    return h;
+}
+static void nc_pd_path(char *out, size_t n, const int *ids, int P) { snprintf(out, n, "%s/%016llx.ncprefix", g_pd, (unsigned long long)nc_pd_sum(ids, (size_t)P * 4, g_pd_id)); }
+typedef struct { char *buf; size_t n; char path[1100]; } NcPdJob;
+static int nc_pd_newer(const void *a, const void *b) { const time_t x = *(const time_t *)a, y = *(const time_t *)b; return x < y ? 1 : x > y ? -1 : 0; }
+typedef struct { time_t t; char name[280]; } NcPdFile;
+static int nc_pd_list(NcPdFile *f, int cap) {   /* the newest first */
+    DIR *d = opendir(g_pd); int n = 0; if (!d) return 0;
+    for (struct dirent *e; (e = readdir(d)) && n < cap;) {
+        const size_t l = strlen(e->d_name); struct stat st; char p[1100]; if (l < 10 || l > 270 || strcmp(e->d_name + l - 9, ".ncprefix")) continue;
+        snprintf(p, sizeof p, "%s/%s", g_pd, e->d_name); if (stat(p, &st)) continue;
+        f[n].t = st.st_mtime; snprintf(f[n++].name, sizeof f->name, "%s", e->d_name);
+    }
+    closedir(d); qsort(f, (size_t)n, sizeof *f, nc_pd_newer); return n;
+}
+static void *nc_pd_writer(void *a) {
+    NcPdJob *j = a; char t[1120]; snprintf(t, sizeof t, "%s.tmp", j->path); FILE *f = fopen(t, "wb"); int ok = 0;
+    if (f) { ok = fwrite(j->buf, 1, j->n, f) == j->n; ok &= !fclose(f); }
+    if (ok && !rename(t, j->path)) {
+        static NcPdFile l[64]; const int n = nc_pd_list(l, 64);
+        for (int i = 8; i < n; i++) { char p[1100]; snprintf(p, sizeof p, "%s/%s", g_pd, l[i].name); unlink(p); }
+    } else unlink(t);
+    free(j->buf); free(j); return NULL;
+}
+static void nc_pd_write(const int *ids, int P) {   /* the state stands at P */
+    if (!g_pd || !g_ps.on) return;
+    NcPdJob *j = xm(sizeof *j); nc_pd_path(j->path, sizeof j->path, ids, P);
+    if (!access(j->path, F_OK)) { utimes(j->path, NULL); free(j); return; }
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts); const int np = nc_ps_parts(parts);
+    NcPdHead h = {{'N', 'C', 'P', 'R', 'E', 'F', '1', 0}, g_pd_id, coli_ps_span(parts, np, P), nc_ps_state(NULL, 1), 0, P, np};
+    const size_t body = (size_t)P * 4 + h.rows + h.state; j->n = sizeof h + body; j->buf = malloc(j->n);
+    if (!j->buf) { free(parts); free(j); return; }
+    char *b = j->buf + sizeof h; memcpy(b, ids, (size_t)P * 4); coli_ps_rows(parts, np, 0, P, b + (size_t)P * 4, 1); nc_ps_state(b + (size_t)P * 4 + h.rows, 1);
+    h.sum = nc_pd_sum(b, body, g_pd_id); memcpy(j->buf, &h, sizeof h); free(parts);
+    pthread_t th; if (pthread_create(&th, NULL, nc_pd_writer, j)) nc_pd_writer(j); else pthread_detach(th);
+}
+static void nc_pd_load(int cuda) {   /* the store set up, nothing read yet: the files' checkpoints into it */
+    const char *e = getenv("NC_PREFIX_DIR"); if (!e || !*e || !g_ps.on) return;
+    g_pd = e; mkdir(e, 0700); const double t0 = now(); int kept = 0; size_t bytes = 0;
+    ColiPsPart *parts = xm((size_t)M.nb * 4 * sizeof *parts); const int np = nc_ps_parts(parts);
+    g_pd_id = nc_pd_sum(__DATE__ __TIME__, strlen(__DATE__ __TIME__), 0x51ed270b0f7a5e3dull); g_pd_id = nc_pd_sum(&M.topk, sizeof M.topk, g_pd_id);
+    for (int f = 0; f < g_S.nfd; f++) { struct stat st; const int64_t v[2] = {fstat(g_S.fds[f], &st) ? 0 : (int64_t)st.st_mtime, (int64_t)g_S.sizes[f]}; g_pd_id = nc_pd_sum(v, sizeof v, g_pd_id); }
+    for (int i = 0; i < np; i++) { const uint64_t v = parts[i].row; g_pd_id = nc_pd_sum(&v, 8, g_pd_id); }
+    static NcPdFile l[64]; const int n = nc_pd_list(l, 64);
+    for (int i = (n < 8 ? n : 8) - 1; i >= 0; i--) {   /* the last used last: the store's newest */
+        char p[1100]; snprintf(p, sizeof p, "%s/%s", g_pd, l[i].name); FILE *f = fopen(p, "rb"); NcPdHead h; if (!f) continue;
+        char *b = NULL; size_t body = 0; int ok = fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, "NCPREF1", 8) && h.id == g_pd_id && h.P > 0 && h.P < M.ctx && h.np == np
+            && h.rows == coli_ps_span(parts, np, h.P) && h.state == nc_ps_state(NULL, 1);
+        if (ok) { body = (size_t)h.P * 4 + h.rows + h.state; b = malloc(body); ok = b && fread(b, 1, body, f) == body && nc_pd_sum(b, body, g_pd_id) == h.sum; }
+        fclose(f);
+        if (ok) {
+            state_op(cuda, 0); coli_ps_rows(parts, np, 0, h.P, b + (size_t)h.P * 4, 0); nc_ps_state(b + (size_t)h.P * 4 + h.rows, 0);
+            if (nc_ps_save((const int *)b, h.P)) { kept++; bytes += body; }
+        }
+        free(b);
+    }
+    free(parts); state_op(cuda, 0); M.pos = 0;
+    fprintf(stderr, "[PREFIX] disk: %d of %d checkpoints in %s back in the store, %.1f MiB in %.2f s\n", kept, n, g_pd, bytes / 1048576.0, now() - t0);
+}
+static void nc_pd_used(const int *ids, int P) { if (g_pd) { char p[1100]; nc_pd_path(p, sizeof p, ids, P); if (!access(p, F_OK)) utimes(p, NULL); } }
 static uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 static double rand01(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 7; g_rng ^= g_rng << 17; return (double)(g_rng >> 11) / 9007199254740992.0; }
 static int pick(const int *best, const float *bv, int K, float temp, float top_p) {
@@ -808,9 +976,41 @@ static const char *nc_place_picture(const int *ids, int n, int *map, int *first,
     return NULL;
 }
 
+static const char *g_usage_path;
+/* ids[i, to) read into the state, in chunks on the card, a CANCEL polled between; else, or without room for the chunks'
+ * workspace, a token at a time. The position reached */
+static int serve_read(int cuda, const int *ids, int i, int to, float *lg, int K, int *best, float *bv,
+                      ColiServeWireProfile *prof, const char *id, int *cancelled) {
+#ifdef NC_CUDA
+    const char *e = getenv("NC_PREFILL");
+    if (cuda && to - i > 8 && (!e || atoi(e))) {
+        const int CH = 8192;
+        while (i < to && !(*cancelled = serve_poll_cancel(prof, id))) {
+            nc_cuda_prefill(&M, ids + i, to - i < CH ? to - i : CH);
+            if (M.pos == i) break;
+            i = M.pos;
+        }
+    }
+#endif
+    for (int k = 0; i < to && !*cancelled; i++, k++) {
+        if (!(k & 255) && (*cancelled = serve_poll_cancel(prof, id))) break;
+        step(cuda, ids[i], lg, K, best, bv);
+    }
+    return i;
+}
+
+static void serve_logits(const int *best, const float *bv) {   /* COLI_LOGIT_DUMP: coli_logit_dump's line, from the step's best 5 */
+    fprintf(stderr, "[LOGITS]");
+    for (int k = 0; k < 5; k++) fprintf(stderr, " %d:%.6f", best[k], bv[k]);
+    fprintf(stderr, "\n");
+}
+
 static int run_serve(Tok *T, int cuda) {
     coli_serve_stdio_init();
-    g_cuda = cuda;
+    g_cuda = g_ps_cuda = cuda;
+    const char *pe = getenv("COLI_KV_PREFIX");
+    const int reuse = !(pe && *pe == '0'), plog = getenv("COLI_PREFIX_LOG") != NULL, ldump = getenv("COLI_LOGIT_DUMP") != NULL;
+    int ps_ready = 0, kept = 0;   /* the store set up; the positions of the slot's conversation it holds */
     const int vision = nc_has_tower();
     if (!coli_serve_write_ready_caps(stdout, rss_gb(), vision ? "vision=1" : "vision=0")) return 1;
     ColiServeWireProfile prof; memset(&prof, 0, sizeof prof);
@@ -861,37 +1061,44 @@ static int run_serve(Tok *T, int cuda) {
         int lim = n;
         if (at != pic_at || dg != pic_dg) { if (at >= 0) lim = at; if (pic_at >= 0 && pic_at < lim) lim = pic_at; }
         int from = 0;
-        if (nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
-        else if (nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
-        else state_op(cuda, 0);
+        if (!ps_ready) { ps_ready = 1; coli_ps_init_env(&g_ps, !reuse, compat_mem_available_gb() * 1024.0); nc_pd_load(cuda); }
+        if (reuse && nfed > 0 && nfed < n && nfed <= lim && !memcmp(fed, ids, (size_t)nfed * 4)) from = nfed;
+        else if (reuse && nck > 0 && nck < n && nck <= lim && !memcmp(ck, ids, (size_t)nck * 4)) { state_op(cuda, 2); from = nck; }
+        else {
+            if (pic_at < 0) nc_ps_leave(fed, nfed, ck, nck, kept);
+            state_op(cuda, 0); kept = 0;
+        }
+        if (at < 0) {   /* the store's, when it reaches further */
+            int same = 0; while (same < nfed && same < lim && fed[same] == ids[same]) same++;
+            const int got = nc_ps_take(ids, n, from, same);
+            if (got) { from = kept = got; nc_pd_used(ids, got); }
+        }
+        if (plog) fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens\n", from ? "reusing" : "no reuse,", from, n);
         pic_at = at; pic_dg = dg;
         if (at >= 0) { M.vis_rows = g_rows.rows; M.vis_map = vmap; M.vis_len = n; }
         M.pos = from;
         coli_serve_write_accept(stdout, cmd.id, n);
-        int best[16], K = cmd.temperature > 1e-6f ? 16 : 1; float bv[16];
+        int best[16], K = cmd.temperature > 1e-6f ? 16 : ldump ? 5 : 1; float bv[16];
         const double t0 = now();
-        int cancelled = 0, i = from;
-#ifdef NC_CUDA
-        { const char *e = getenv("NC_PREFILL"); if (cuda && n - 1 - from > 8 && (!e || atoi(e))) {   /* the prompt but its last token in chunks, a CANCEL between */
-            const int CH = 8192;
-            for (; i < n - 1 && !cancelled; i += (n - 1 - i < CH ? n - 1 - i : CH)) {
-                if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-                nc_cuda_prefill(&M, ids + i, n - 1 - i < CH ? n - 1 - i : CH);
-            }
-        } }
-#endif
-        for (; i < n && !cancelled; i++) {
-            if (!((i - from) & 255) && (cancelled = serve_poll_cancel(&prof, cmd.id))) break;
-            step(cuda, ids[i], lg, K, best, bv);
+        /* the prompt but its last token, in pieces where its messages start ([INST]; [/INST] opens the reply), each kept */
+        static const int opens[2] = {3, 4};
+        int cancelled = 0, i = from, marks[2];
+        const int nm = g_ps.on && at < 0 ? coli_ps_marks(ids, n, from, g_ps.B, opens, 2, marks) : 0;
+        for (int k = 0; k < nm && !cancelled; k++) {
+            i = serve_read(cuda, ids, i, marks[k], lg, K, best, bv, &prof, cmd.id, &cancelled);
+            if (!cancelled && nc_ps_save(ids, i)) { kept = i; if (!k && !from) nc_pd_write(ids, i); }
         }
+        if (!cancelled) i = serve_read(cuda, ids, i, n - 1, lg, K, best, bv, &prof, cmd.id, &cancelled);
+        if (!cancelled) serve_read(cuda, ids, i, n, lg, K, best, bv, &prof, cmd.id, &cancelled);
         M.vis_rows = NULL; M.vis_map = NULL; M.vis_len = 0;   /* the answer's tokens are text */
         nfed = cancelled ? 0 : n; if (!cancelled) memcpy(fed, ids, (size_t)n * 4);
         if (!cancelled) { state_op(cuda, 1); memcpy(ck, ids, (size_t)n * 4); nck = n; }   /* the checkpoint: the prompt's end */
-        else { nck = -1; state_op(cuda, 0); M.pos = 0; }
+        else { nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
         const double t1 = now();
         int gen = 0, eos = 0;
         for (int s = 0; s < budget && !cancelled; s++) {
             if ((cancelled = serve_poll_cancel(&prof, cmd.id))) break;
+            if (ldump) serve_logits(best, bv);
             const int tk = pick(best, bv, K, cmd.temperature, cmd.top_p);
             if (tk == 2) { eos = 1; break; }   /* </s> */
             const int nb = tok_decode(T, &tk, 1, out, (int)sizeof out);
@@ -899,7 +1106,7 @@ static int run_serve(Tok *T, int cuda) {
             gen++;
             if (s + 1 < budget && M.pos < M.ctx) { step(cuda, tk, lg, K, best, bv); fed[nfed++] = tk; }
         }
-        if (cancelled) { nfed = 0; nck = -1; state_op(cuda, 0); M.pos = 0; }
+        if (cancelled) { nfed = 0; nck = -1; kept = 0; state_op(cuda, 0); M.pos = 0; }
         const double el = now() - t1;
         ColiServeDone done; memset(&done, 0, sizeof done);
         done.completion_tokens = gen; done.tokens_per_second = gen > 0 && el > 0 ? gen / el : 0.0;
@@ -908,9 +1115,13 @@ static int run_serve(Tok *T, int cuda) {
         coli_serve_write_done(stdout, cmd.id, &done);
         fprintf(stderr, "nemochonk serve: %d prompt tokens (%d read again from %d) in %.2f s, %d answer tokens %.2f tok/s\n",
                 n, n - from, from, t1 - t0, gen, done.tokens_per_second);
+#ifdef NC_CUDA
+        if (cuda && g_usage_path && !getenv("NC_NO_USAGE_SAVE")) nc_cuda_save_usage(&M, g_usage_path);   /* a server is stopped by a signal more often than at the end of its input */
+#endif
         coli_serve_command_dispose(&cmd);
         if (cancelled == 2) break;
     }
+    coli_ps_report(&g_ps); coli_ps_clear(&g_ps);
     free(ids); free(fed); free(ck); free(lg); free(vmap);
     return 0;
 }
@@ -955,6 +1166,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "nemochonk: %d blocks, %d experts top %d, loaded in %.1f s\n", M.nb, M.nexp, M.topk, now() - t0);
 #ifdef NC_CUDA
     char usage[1100]; snprintf(usage, sizeof usage, "%s/.nc_usage", dir);
+    g_usage_path = usage;
     const int mtp_w = getenv("NC_MTP") ? atoi(getenv("NC_MTP")) : 0;   /* MTP drafts on the card: drafts a round (1); 0 off */
     if (cuda && mtp_w > 0) { mtp_load(); if (!g_mtp_on) { fprintf(stderr, "nemochonk: the checkpoint has no MTP head\n"); return 2; } }
 #ifdef NC_GPU_DLL
@@ -998,11 +1210,24 @@ int main(int argc, char **argv) {
     }
     if (n < 64) { printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n"); }
     float *lg = xm((size_t)M.out.O * 4);
+#ifdef NC_CUDA
+    if (cuda && getenv("NC_NLL")) {   /* NC_NLL=F: the text's own tokens from F on, one at a time: the mean of -log p, and how often the first pick is right */
+        int f = atoi(getenv("NC_NLL")); if (f < 9) f = 9; if (f > n - 1) f = n - 1;
+        int b1[16]; float v1[16]; double nll = 0; long hit = 0, c = 0; const int pc = getenv("NC_NLL_PIECE") ? atoi(getenv("NC_NLL_PIECE")) : f;   /* the text before F read in pieces of so many tokens */
+        for (int i = 0; i < f - 1; i += pc) { const double b = now(); const int k = f - 1 - i < pc ? f - 1 - i : pc; nc_cuda_prefill(&M, ids + i, k); fprintf(stderr, "piece of %d: %.2f s\n", k, now() - b); }
+        const double a = now();
+        for (int i = f - 1; i + 1 < n; i++) {
+            nc_cuda_forward(&M, ids[i], lg, 1, b1, v1); float mx = -INFINITY; int am = 0; for (int j = 0; j < M.out.O; j++) if (lg[j] > mx) { mx = lg[j]; am = j; }
+            double z = 0; for (int j = 0; j < M.out.O; j++) z += exp((double)(lg[j] - mx)); nll += log(z) - (double)(lg[ids[i + 1]] - mx); hit += am == ids[i + 1]; c++;
+        }
+        fprintf(stderr, "nemochonk nll: %ld tokens, mean %.4f, first pick right %.2f%%, %.1f tok/s\n", c, nll / c, 100.0 * hit / c, c / (now() - a)); return 0;
+    }
+#endif
     double tp0 = now();
     int best[16]; float bv[16]; const int K = top;
     int i0 = 0;
 #ifdef NC_CUDA
-    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = n - 1; } }
+    { const char *e = getenv("NC_PREFILL"); if (cuda && n > 8 && (!e || atoi(e))) { nc_cuda_prefill(&M, ids, n - 1); i0 = M.pos; } }   /* (what it read: nothing without room for its workspace) */
 #endif
     int *dr = mtp_depth ? (int *)xm((size_t)M.ctx * 8 * 4) : NULL;   /* position t's drafts of tokens t + 2 .. */
     float *hd = mtp_depth ? xm((size_t)M.dim * 4) : NULL, *lgd = mtp_depth ? xm((size_t)M.out.O * 4) : NULL;
