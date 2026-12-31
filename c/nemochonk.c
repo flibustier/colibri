@@ -1225,7 +1225,7 @@ int main(int argc, char **argv) {
             nc_cuda_forward(&M, ids[i], lg, 1, b1, v1); float mx = -INFINITY; int am = 0; for (int j = 0; j < M.out.O; j++) if (lg[j] > mx) { mx = lg[j]; am = j; }
             double z = 0; for (int j = 0; j < M.out.O; j++) z += exp((double)(lg[j] - mx)); nll += log(z) - (double)(lg[ids[i + 1]] - mx); hit += am == ids[i + 1]; c++;
         }
-        fprintf(stderr, "nemochonk nll: %ld tokens, mean %.4f, first pick right %.2f%%, %.1f tok/s\n", c, nll / c, 100.0 * hit / c, c / (now() - a)); return 0;
+        fprintf(stderr, "nemochonk nll: %ld tokens, mean %.4f, first pick right %.2f%%, %.1f tok/s\n", c, nll / c, 100.0 * hit / c, c / (now() - a)); { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); } return 0;
     }
 #endif
     double tp0 = now();

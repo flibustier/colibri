@@ -14,17 +14,18 @@
 #include <sys/mman.h>
 #include <atomic>
 #include <deque>
-#define HC_PARTS 4
 static double hc_now() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 #include <execinfo.h>
 #include <signal.h>
 static void hc_segv(int sig, siginfo_t *si, void *) { void *b[40]; const int n = backtrace(b, 40); fprintf(stderr, "nemochonk hostcache: signal %d at %p\n", sig, si->si_addr); backtrace_symbols_fd(b, n, 2); _exit(139); }
 static struct {
-    int on, n, npin, nkey, nexp; size_t run, stride, part; uint8_t *mem;
+    int parts, mir;   /* an expert's pieces, a read each; the ones from mir on are read from the second drive, when there is one */
+    int on, n, npin, nkey, nexp, nmoe; size_t run, stride, part; uint8_t *mem;
     int *of, *key; long long *hold, op; std::atomic<int> *left, *todo;
     double *score, inc, grow;
     const uint8_t **orig; Expert *ox; int *kf; int64_t *ko; int fd[64], fdm; int64_t mstride;
-    pthread_mutex_t mu; pthread_cond_t cv; std::deque<int> hi, lo;
+    pthread_mutex_t mu; pthread_cond_t cv; std::deque<int> hi, mid, lo;   /* the pieces to read: wanted now, guessed for the next block (NC_AHEAD), behind the requests */
+    long long guess, gused; uint8_t *gmark;
     std::atomic<long long> rbytes, rmir; long long ram, ssd, wb, scr, prom; double twait;
     std::vector<std::pair<int, int>> wbq;   /* the write-backs (RAM slot, card slot) the next staging issues */
     double tr, tw, tc, ts, t0; long long nw;   /* seconds: the card's picks, the SSD, the CPU's products, the staging */
@@ -42,10 +43,10 @@ static void hc_point(int k, const uint8_t *b) {
 }
 static void hc_part(int s, int p) {
     const int k = HC.key[s]; const int64_t o0 = HC.ko[k] & ~(int64_t)4095, end = HC.ko[k] + (int64_t)HC.run;
-    const int64_t a = o0 + (int64_t)p * HC.part; int64_t z = p == HC_PARTS - 1 ? (end + 4095) & ~(int64_t)4095 : a + (int64_t)HC.part;
+    const int64_t a = o0 + (int64_t)p * HC.part; int64_t z = p == HC.parts - 1 ? (end + 4095) & ~(int64_t)4095 : a + (int64_t)HC.part;
     uint8_t *dst = HC.mem + (size_t)s * HC.stride + (a - o0);
-    const bool mir = HC.fdm >= 0 && p >= HC_PARTS / 2;
-    const int64_t src = mir ? (int64_t)k * HC.mstride + (int64_t)(p - HC_PARTS / 2) * HC.part : a;
+    const bool mir = HC.fdm >= 0 && p >= HC.mir;
+    const int64_t src = mir ? (int64_t)k * HC.mstride + (int64_t)(p - HC.mir) * HC.part : a;
     int64_t got = 0; const int64_t need = std::min(z, end) - a;
     while (got < need) { const ssize_t r = pread(mir ? HC.fdm : HC.fd[HC.kf[k]], dst + got, (size_t)(z - a - got), src + got); if (r <= 0) break; got += r; }
     if (got < need) { static int said; if (!said++) fprintf(stderr, "nemochonk hostcache: a direct read failed, the mapping's bytes instead\n");
@@ -56,11 +57,11 @@ static void hc_part(int s, int p) {
 static void *hc_io(void *) {
     for (;;) {
         pthread_mutex_lock(&HC.mu);
-        while (HC.hi.empty() && HC.lo.empty()) pthread_cond_wait(&HC.cv, &HC.mu);
-        std::deque<int> &q = HC.hi.empty() ? HC.lo : HC.hi; const int it = q.front(); q.pop_front();
+        while (HC.hi.empty() && HC.mid.empty() && HC.lo.empty()) pthread_cond_wait(&HC.cv, &HC.mu);
+        std::deque<int> &q = !HC.hi.empty() ? HC.hi : !HC.mid.empty() ? HC.mid : HC.lo; const int it = q.front(); q.pop_front();
         pthread_mutex_unlock(&HC.mu);
-        const int s = it / HC_PARTS, bit = 1 << (it % HC_PARTS);
-        if (HC.todo[s].fetch_and(~bit) & bit) hc_part(s, it % HC_PARTS);
+        const int s = it / HC.parts, bit = 1 << (it % HC.parts);
+        if (HC.todo[s].fetch_and(~bit) & bit) hc_part(s, it % HC.parts);
     }
     return nullptr;
 }
@@ -95,19 +96,20 @@ static void hc_take(int s, int k) {
     HC.key[s] = k; HC.of[k] = s; hc_point(k, hc_data(s));
 }
 /* experts wanted in RAM: reads started for those that are not; held to operation `until` */
-static void hc_fetch(const int *ks, int n, long long until, bool bg = false) {
+static void hc_fetch(const int *ks, int n, long long until, bool bg = false, bool guess = false) {
     bool any = false;
     for (int i = 0; i < n; i++) {
         const int k = ks[i]; int s = HC.of[k];
         if (HC.kf[k] < 0) continue;
         if (s >= 0) {
             HC.hold[s] = std::max(HC.hold[s], until);
-            if (bg || HC.todo[s].load() == 0) continue;   /* else queued behind the warm start: ahead of it now */
+            if (bg || guess || HC.todo[s].load() == 0) continue;   /* else queued behind the warm start: ahead of it now */
         } else {
             s = hc_victim(false); if (s < 0) continue;
-            hc_take(s, k); HC.hold[s] = until; HC.left[s] = HC_PARTS; HC.todo[s] = (1 << HC_PARTS) - 1; HC.ssd++;
+            if (guess) { HC.guess++; HC.gmark[k] = 1; }
+            hc_take(s, k); HC.hold[s] = until; HC.left[s] = HC.parts; HC.todo[s] = (1 << HC.parts) - 1; HC.ssd++;
         }
-        pthread_mutex_lock(&HC.mu); for (int p = 0; p < HC_PARTS; p++) (bg ? HC.lo : HC.hi).push_back(s * HC_PARTS + p); pthread_mutex_unlock(&HC.mu); any = true;
+        pthread_mutex_lock(&HC.mu); for (int p = 0; p < HC.parts; p++) (guess ? HC.mid : bg ? HC.lo : HC.hi).push_back(s * HC.parts + p); pthread_mutex_unlock(&HC.mu); any = true;
     }
     if (any) pthread_cond_broadcast(&HC.cv);
 }
@@ -122,9 +124,11 @@ static void hc_wait(int k) {
 }
 static uint64_t *HC_want; static bool HC_det;
 /* NC_HOST_SKIP=R: a pick from rank R on whose expert is still on the drive is left out of this token (its weight 0) and read
- * for the ones after (also in a prompt's piece of up to NC_HOST_SKIP_ROWS tokens, 512), the lightest first and at most NC_HOST_SKIP_MAX (0.2) of the layer's weight; NC_HOST_RANKS=1 reports each rank's share of the weight */
-static int HC_skip, HC_skrows = 512; static double HC_skmax = 0.2; static long long HC_nskip, HC_npick; static double HC_wskip, HC_wall, HC_rank[KMAX];
-static void hc_skipped() { fprintf(stderr, "nemochonk hostcache: %lld of %lld picks left out (%.3f%% of the weight)\n", HC_nskip, HC_npick, HC_wall > 0 ? 100 * HC_wskip / HC_wall : 0.);
+ * for the ones after (also in a prompt's piece of up to NC_HOST_SKIP_ROWS tokens, 512), the lightest first and at most NC_HOST_SKIP_MAX (0.2) of the layer's weight; NC_HOST_SKIP_READ=S: one left out is read only when its
+ * decayed uses before this one were S or more (0: always), for a cache so small that most would be put out before they serve; NC_HOST_RANKS=1 reports each rank's share of the weight */
+static int HC_skip, HC_skrows = 512; static double HC_skmax = 0.2, HC_skread; static int HC_sub, HC_nalt, HC_alt[KMAX]; static float HC_altw[KMAX]; static long long HC_nsub;   /* NC_HOST_SUB=1: one left out gives its place to the router's next pick that is at hand */
+static long long HC_nskip, HC_npick; static double HC_wskip, HC_wall, HC_rank[KMAX];
+static void hc_skipped() { fprintf(stderr, "nemochonk hostcache: %lld of %lld picks left out (%.3f%% of the weight), %lld of them replaced\n", HC_nskip, HC_npick, HC_wall > 0 ? 100 * HC_wskip / HC_wall : 0., HC_nsub);
     if (getenv("NC_HOST_RANKS")) { fprintf(stderr, "nemochonk hostcache: weight by rank:"); for (int k = 0; k < HC.m->topk; k++) fprintf(stderr, " %.1f%%", 100 * HC_rank[k] / HC_wall); fprintf(stderr, "\n"); } }
 static void hc_said() { fprintf(stderr, "nemochonk hostcache: %lld checked, %lld bad\n", HC.nchk, HC.nbad); }
 /* NC_HOST_CHECK: an expert about to be used, against the file's bytes; the card's copy of one it holds */
@@ -142,6 +146,12 @@ static void hc_check_card(int k, int sl) {
     CK(cudaMemcpy(b, D.slots + (size_t)sl * D.slot_bytes, D.slot_bytes, cudaMemcpyDeviceToHost)); hc_check(k, b);
 }
 static void hc_touch(int k, double w) { HC.score[k] += w * HC.inc; }
+/* the next block's likely picks (its router on the streams a block early), read behind this block's own */
+static void hc_ahead(int bi, const volatile int *ids, int n) {
+    int ks[KMAX], c = 0;
+    for (int i = 0; i < n; i++) { const int k = bi * HC.nexp + ids[i]; if (!hc_on_card(k)) ks[c++] = k; }
+    if (c) hc_fetch(ks, c, HC.op + 1, false, true);
+}
 static void hc_tick() { HC.ntick++; HC.inc *= HC.grow; if (HC.inc > 1e200) { for (int k = 0; k < HC.nkey; k++) HC.score[k] /= HC.inc; HC.inc = 1; } }
 /* an expert leaving the card: its RAM slot if it has none (pinned, and only over a lower score); -1 to let it go */
 static int hc_writeback(int k) {
@@ -196,9 +206,11 @@ static void hc_refill() {
 }
 static void hc_init(NcModel *m) {
     const char *e = getenv("NC_HOST_GB"); const double gb = e ? atof(e) : 0; if (gb <= 0 || !m->nfile) return;
-    HC.m = m; HC.nexp = m->nexp; HC.nkey = (m->nb + 1) * m->nexp;
+    HC.m = m; for (int i = 0; i < m->nb; i++) HC.nmoe += m->b[i].ffn == 'E'; HC.nexp = m->nexp; HC.nkey = (m->nb + 1) * m->nexp;
+    e = getenv("NC_HOST_PARTS"); HC.parts = e && atoi(e) > 0 && atoi(e) <= 16 ? atoi(e) : 4;
+    e = getenv("NC_MIRROR_FROM"); HC.mir = e && atoi(e) > 0 && atoi(e) < HC.parts ? atoi(e) : (HC.parts + 1) / 2;   /* (the second drive's file is made for one pair of the two) */
     HC.run = (size_t)m->einter * (m->lat / 2) + (size_t)m->einter * (m->lat / 32) + (size_t)m->lat * (m->einter / 2) + (size_t)m->lat * (m->einter / 32);
-    HC.stride = ((HC.run + 4095) & ~(size_t)4095) + 4096; HC.part = ((HC.stride / HC_PARTS) + 4095) & ~(size_t)4095; HC.mstride = (int64_t)(HC.stride - 2 * HC.part + 4095) & ~(int64_t)4095;
+    HC.stride = ((HC.run + 4095) & ~(size_t)4095) + 4096; HC.part = ((HC.stride / HC.parts) + 4095) & ~(size_t)4095; HC.mstride = (int64_t)(HC.stride - HC.mir * HC.part + 4095) & ~(int64_t)4095;
     HC.n = (int)(gb * 1e9 / HC.stride); const size_t bytes = (size_t)HC.n * HC.stride;
     HC.mem = (uint8_t *)mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (HC.mem == MAP_FAILED) { fprintf(stderr, "nemochonk hostcache: no %.1f GB\n", gb); return; }
@@ -209,7 +221,7 @@ static void hc_init(NcModel *m) {
     for (int f = 0; f < m->nfile && f < 64; f++) { char p[64]; snprintf(p, sizeof p, "/proc/self/fd/%d", m->ffd[f]); HC.fd[f] = open(p, O_RDONLY | O_DIRECT); }
     e = getenv("NC_MIRROR_FILE"); HC.fdm = e ? open(e, O_RDONLY | O_DIRECT) : -1; if (e && HC.fdm < 0) fprintf(stderr, "nemochonk hostcache: %s not read\n", e);
     HC.of = (int *)malloc(sizeof(int) * HC.nkey); HC.kf = (int *)malloc(sizeof(int) * HC.nkey); HC.ko = (int64_t *)calloc(HC.nkey, 8); HC.orig = (const uint8_t **)calloc(HC.nkey, sizeof(void *)); HC.ox = (Expert *)calloc(HC.nkey, sizeof(Expert)); HC.score = (double *)calloc(HC.nkey, 8);
-    HC.key = (int *)malloc(sizeof(int) * HC.n); HC.hold = (long long *)calloc(HC.n, 8); HC.left = new std::atomic<int>[HC.n]; HC.todo = new std::atomic<int>[HC.n];
+    HC.gmark = (uint8_t *)calloc(HC.nkey, 1); HC.key = (int *)malloc(sizeof(int) * HC.n); HC.hold = (long long *)calloc(HC.n, 8); HC.left = new std::atomic<int>[HC.n]; HC.todo = new std::atomic<int>[HC.n];
     for (int s = 0; s < HC.n; s++) { HC.key[s] = -1; HC.left[s] = 0; HC.todo[s] = 0; }
     const size_t s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     int ok = 0; HC.first = -1;
@@ -225,7 +237,7 @@ static void hc_init(NcModel *m) {
         const int o = open(e, O_WRONLY | O_CREAT, 0644); uint8_t *b = (uint8_t *)aligned_alloc(4096, HC.mstride); int64_t w = 0;
         if (o < 0 || !b) { perror(e); exit(1); }
         for (int k = 0; k < HC.nkey; k++) if (HC.kf[k] >= 0) {
-            const int64_t a = (HC.ko[k] & ~(int64_t)4095) + (HC_PARTS / 2) * (int64_t)HC.part, z = std::min((int64_t)m->fsize[HC.kf[k]], a + HC.mstride);
+            const int64_t a = (HC.ko[k] & ~(int64_t)4095) + HC.mir * (int64_t)HC.part, z = std::min((int64_t)m->fsize[HC.kf[k]], a + HC.mstride);
             memset(b, 0, HC.mstride); memcpy(b, m->fbase[HC.kf[k]] + a, (size_t)(z - a));
             if (pwrite(o, b, HC.mstride, (int64_t)k * HC.mstride) != HC.mstride) { perror(e); exit(1); }
             w += HC.mstride; if (k % 512 == 0) { fdatasync(o); posix_fadvise(o, 0, 0, POSIX_FADV_DONTNEED); }
@@ -233,7 +245,7 @@ static void hc_init(NcModel *m) {
         if (fsync(o)) { perror(e); exit(1); }
         close(o); fprintf(stderr, "nemochonk hostcache: %s written, %.1f GB\n", e, w / 1e9); exit(0);
     }
-    { const char *k = getenv("NC_HOST_SKIP"); HC_skip = k ? atoi(k) : 0; if ((k = getenv("NC_HOST_SKIP_MAX"))) HC_skmax = atof(k); if ((k = getenv("NC_HOST_SKIP_ROWS"))) HC_skrows = atoi(k); if (HC_skip > 0 || getenv("NC_HOST_RANKS")) atexit(hc_skipped); }
+    { const char *k = getenv("NC_HOST_SKIP"); HC_skip = k ? atoi(k) : 0; if ((k = getenv("NC_HOST_SKIP_MAX"))) HC_skmax = atof(k); if ((k = getenv("NC_HOST_SUB"))) HC_sub = atoi(k) && HC_skip > 0; if ((k = getenv("NC_HOST_SKIP_READ"))) HC_skread = atof(k); if ((k = getenv("NC_HOST_SKIP_ROWS"))) HC_skrows = atoi(k); if (HC_skip > 0 || getenv("NC_HOST_RANKS")) atexit(hc_skipped); }
     HC.check = getenv("NC_HOST_CHECK") != nullptr; HC_det = getenv("NC_HOST_DET") != nullptr; if (HC.check) { HC_want = (uint64_t *)calloc(HC.nkey, 8); atexit(hc_said); }
     if (HC.check) { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hc_segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr); }
     for (int f = 0; f < m->nfile; f++) { madvise((void *)m->fbase[f], m->fsize[f], MADV_DONTNEED); posix_fadvise(m->ffd[f], 0, 0, POSIX_FADV_DONTNEED); if (!getenv("NC_HOST_CHECK")) madvise((void *)m->fbase[f], m->fsize[f], MADV_RANDOM); }
@@ -243,5 +255,5 @@ static void hc_init(NcModel *m) {
     HC.scan = -1;
     HC.nscr = KMAX; D.nslots -= HC.nscr; D.nact = D.nslots;   /* the card's last slots: a miss too rare to stay runs from there */
     HC.on = 1;
-    fprintf(stderr, "nemochonk hostcache: %d experts in RAM (%.1f GB, %d of them pinned), %d of %d readable whole%s\n", HC.n, bytes / 1e9, HC.npin, ok, HC.nkey, HC.fdm >= 0 ? ", half of each from the second drive" : "");
+    fprintf(stderr, "nemochonk hostcache: %d experts in RAM (%.1f GB, %d of them pinned), %d of %d readable whole%s\n", HC.n, bytes / 1e9, HC.npin, ok, HC.nkey, HC.fdm >= 0 ? ", a part of each from the second drive" : "");
 }
