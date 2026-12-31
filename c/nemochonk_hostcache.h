@@ -126,7 +126,7 @@ static uint64_t *HC_want; static bool HC_det;
 /* NC_HOST_SKIP=R: a pick from rank R on whose expert is still on the drive is left out of this token (its weight 0) and read
  * for the ones after (also in a prompt's piece of up to NC_HOST_SKIP_ROWS tokens, 512), the lightest first and at most NC_HOST_SKIP_MAX (0.2) of the layer's weight; NC_HOST_SKIP_READ=S: one left out is read only when its
  * decayed uses before this one were S or more (0: always), for a cache so small that most would be put out before they serve; NC_HOST_RANKS=1 reports each rank's share of the weight */
-static int HC_skip, HC_skrows = 512; static double HC_skmax = 0.2, HC_skread; static int HC_sub, HC_nalt, HC_alt[RMAX]; static float HC_altw[RMAX]; static long long HC_nsub;   /* NC_HOST_SUB=N: one left out gives its place to the first at hand of the router's N next ones */
+static int HC_skip, HC_skrows = 512; static double HC_skmax = 0.2, HC_skread; static int HC_sub, HC_subcard, HC_nalt, HC_alt[RMAX]; static float HC_altw[RMAX]; static long long HC_nsub;   /* NC_HOST_SUB=N: one left out gives its place to the first at hand of the router's N next ones; NC_HOST_SUB_CARD=1: of those the card holds, which cost no copy nor CPU product */
 static long long HC_nskip, HC_npick; static double HC_wskip, HC_wall, HC_rank[KMAX];
 static void hc_skipped() { fprintf(stderr, "nemochonk hostcache: %lld of %lld picks left out (%.3f%% of the weight), %lld of them replaced\n", HC_nskip, HC_npick, HC_wall > 0 ? 100 * HC_wskip / HC_wall : 0., HC_nsub);
     if (getenv("NC_HOST_RANKS")) { fprintf(stderr, "nemochonk hostcache: weight by rank:"); for (int k = 0; k < HC.m->topk; k++) fprintf(stderr, " %.1f%%", 100 * HC_rank[k] / HC_wall); fprintf(stderr, "\n"); } }
@@ -245,7 +245,7 @@ static void hc_init(NcModel *m) {
         if (fsync(o)) { perror(e); exit(1); }
         close(o); fprintf(stderr, "nemochonk hostcache: %s written, %.1f GB\n", e, w / 1e9); exit(0);
     }
-    { const char *k = getenv("NC_HOST_SKIP"); HC_skip = k ? atoi(k) : 0; if ((k = getenv("NC_HOST_SKIP_MAX"))) HC_skmax = atof(k); if ((k = getenv("NC_HOST_SUB"))) HC_sub = HC_skip > 0 ? std::max(0, std::min(atoi(k), RMAX - m->topk)) : 0; if ((k = getenv("NC_HOST_SKIP_READ"))) HC_skread = atof(k); if ((k = getenv("NC_HOST_SKIP_ROWS"))) HC_skrows = atoi(k); if (HC_skip > 0 || getenv("NC_HOST_RANKS")) atexit(hc_skipped); }
+    { const char *k = getenv("NC_HOST_SKIP"); HC_skip = k ? atoi(k) : 0; if ((k = getenv("NC_HOST_SKIP_MAX"))) HC_skmax = atof(k); if ((k = getenv("NC_HOST_SUB"))) HC_sub = HC_skip > 0 ? std::max(0, std::min(atoi(k), RMAX - m->topk)) : 0; if ((k = getenv("NC_HOST_SUB_CARD"))) HC_subcard = atoi(k); if ((k = getenv("NC_HOST_SKIP_READ"))) HC_skread = atof(k); if ((k = getenv("NC_HOST_SKIP_ROWS"))) HC_skrows = atoi(k); if (HC_skip > 0 || getenv("NC_HOST_RANKS")) atexit(hc_skipped); }
     HC.check = getenv("NC_HOST_CHECK") != nullptr; HC_det = getenv("NC_HOST_DET") != nullptr; if (HC.check) { HC_want = (uint64_t *)calloc(HC.nkey, 8); atexit(hc_said); }
     if (HC.check) { struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_sigaction = hc_segv; sa.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr); }
     for (int f = 0; f < m->nfile; f++) { madvise((void *)m->fbase[f], m->fsize[f], MADV_DONTNEED); posix_fadvise(m->ffd[f], 0, 0, POSIX_FADV_DONTNEED); if (!getenv("NC_HOST_CHECK")) madvise((void *)m->fbase[f], m->fsize[f], MADV_RANDOM); }

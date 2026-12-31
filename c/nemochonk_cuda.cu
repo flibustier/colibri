@@ -1621,7 +1621,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         for (int k = m->topk - 1; k >= HC_skip; k--) if (d->slot_of[ids[k]] < 0 && !hc_ready(bi * m->nexp + ids[k])) { if (out + wz[k] > HC_skmax * all) break; out += wz[k]; leave |= 1u << k; }
     }
     if (leave) for (int k = HC_skip, j = 0; k < m->topk; k++) if (leave >> k & 1) {   /* NC_HOST_SUB: the router's next one at hand in its place */
-        while (j < HC_nalt && d->slot_of[HC_alt[j]] < 0 && !hc_ready(bi * m->nexp + HC_alt[j])) j++;
+        while (j < HC_nalt && d->slot_of[HC_alt[j]] < 0 && (HC_subcard || !hc_ready(bi * m->nexp + HC_alt[j]))) j++;
         if (j >= HC_nalt) break;
         later[nl++] = bi * m->nexp + own[k]; HC_nskip++; HC_nsub++; HC_wskip += wz[k]; leave &= ~(1u << k);
         const_cast<int *>(ids)[k] = HC_alt[j]; wz[k] = HC_altw[j++];
@@ -3232,7 +3232,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 std::sort(gone.begin(), gone.end());   /* NC_HOST_SUB: a row's next picks that are at hand, or read for another row, in their place */
                 for (size_t i = 0, j = 0; i < gone.size(); i++) {
                     const int t = gone[i] / K; if (!i || gone[i - 1] / K != t) j = K;
-                    for (; j < K + HC_sub; j++) { const int a = ((volatile int *)PF.h_route)[t * 2 * RMAX + j]; if (!by[a].empty() || d->slot_of[a] >= 0 || pre_at[a] >= 0 || hc_ready(bi * m->nexp + a)) break; }
+                    for (; j < K + HC_sub; j++) { const int a = ((volatile int *)PF.h_route)[t * 2 * RMAX + j]; if (!by[a].empty() || d->slot_of[a] >= 0 || pre_at[a] >= 0 || (!HC_subcard && hc_ready(bi * m->nexp + a))) break; }
                     if (j >= K + HC_sub) continue;
                     by[((volatile int *)PF.h_route)[t * 2 * RMAX + j]].push_back(gone[i]); rw[t * 2 * RMAX + RMAX + gone[i] % K] = rw[t * 2 * RMAX + RMAX + j]; HC_nsub++; j++;
                 }
