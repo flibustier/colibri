@@ -446,7 +446,14 @@ void nc_cpu_expert_rows(const NcModel *m, const Expert *x, const float *lat, int
     free(h);
 }
 void nc_cpu_expert(const NcModel *m, const Expert *x, const float *lat, float *out) {
+    static int q8 = -1; if (q8 < 0) { const char *e = getenv("NC_CPU_Q8"); q8 = e && atoi(e); }   /* NC_CPU_Q8=1: the activations in int8 a group of 32, as the card has them */
     float *h = xm((size_t)m->einter * 4);
+    if (q8) {
+        matmul_mxfp4_i8(h, lat, x->w1, x->s1, 1, m->lat, m->einter);
+        for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
+        matmul_mxfp4_i8(out, h, x->w2, x->s2, 1, m->einter, m->lat);
+        free(h); return;
+    }
     matmul_mxfp4(h, lat, x->w1, x->s1, 1, m->lat, m->einter);
     for (int i = 0; i < m->einter; i++) h[i] = relu2c(h[i]);
     matmul_mxfp4(out, h, x->w2, x->s2, 1, m->einter, m->lat);

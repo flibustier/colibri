@@ -77,6 +77,7 @@ static NcHost g_host;
 #endif
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "nemochonk cuda: %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
 #define KMAX 16
+#define RMAX 64   /* the router's table: a pick's row, its first topk the picks, the next ones the stand-ins of NC_HOST_SUB; ids then weights */
 #define DSA_QB 128   /* the prompt's DSA rows a group */
 
 struct DMat { int kind, O, I; const uint8_t *q; const float *s; const float *f; };
@@ -1129,9 +1130,9 @@ __global__ void k_kvput(KT *kc, KT *vc, const float *kn, const float *vn, int po
 
 /* the router: sigmoid, the bias for the choice (on the scores, or on the logits), top k by the biased keys, weights the unbiased scores normalized */
 __global__ void k_route(const float *lg, const float *bias, float *out, int E, int K, float scale, int logit, int Kn = 0) {   /* Kn: the weights sum to scale over the first Kn picks (all) */
-    __shared__ float key[1024], sco[1024], bv[32]; __shared__ int bi[32], pick[KMAX];
+    __shared__ float key[1024], sco[1024], bv[32]; __shared__ int bi[32], pick[RMAX];
     const int tid = threadIdx.x;
-    lg += (size_t)blockIdx.x * E; out += (size_t)blockIdx.x * 2 * KMAX;
+    lg += (size_t)blockIdx.x * E; out += (size_t)blockIdx.x * 2 * RMAX;
     for (int e = tid; e < E; e += blockDim.x) { sco[e] = sigm(lg[e]); key[e] = (logit ? lg[e] : sco[e]) + bias[e]; }
     __syncthreads();
     for (int k = 0; k < K; k++) {
@@ -1145,7 +1146,7 @@ __global__ void k_route(const float *lg, const float *bias, float *out, int E, i
     }
     if (!tid) {
         float s = 0.f; for (int k = 0; k < (Kn ? Kn : K); k++) s += sco[pick[k]];
-        for (int k = 0; k < K; k++) { ((int *)out)[k] = pick[k]; out[KMAX + k] = sco[pick[k]] / s * scale; }
+        for (int k = 0; k < K; k++) { ((int *)out)[k] = pick[k]; out[RMAX + k] = sco[pick[k]] / s * scale; }
     }
 }
 
@@ -1313,7 +1314,7 @@ __global__ void k_ex2p_r(const int8_t *__restrict__ hq, const float *__restrict_
 }
 __global__ void k_ex_tail_r(const float *O, const float *route, const float *nw, float *lat2, int L, int K, float eps) {
     __shared__ float red[32], tw[KMAX];
-    if (threadIdx.x < K) tw[threadIdx.x] = route[KMAX + threadIdx.x];
+    if (threadIdx.x < K) tw[threadIdx.x] = route[RMAX + threadIdx.x];
     __syncthreads();
     float ss = 0.f;
     for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) if (tw[k] != 0.f) a += tw[k] * O[(size_t)k * L + d]; lat2[d] = a; ss += a * a; }
@@ -1512,7 +1513,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     D.P = dzero(maxo); D.G = dzero(1024);   /* the router's logits (512) or a GDP layer's gates (96) */ D.Y = dzero((size_t)m->nh * m->hd > 4096 ? (size_t)m->nh * m->hd : 4096);
     D.lat = dzero(m->lat); D.lat2 = dzero(m->lat); D.H = dzero((size_t)KMAX * m->einter); D.O = dzero((size_t)KMAX * m->lat);
     D.logits = dzero(m->out.O); D.tv = dzero(KMAX); D.ti = (int *)dmalloc(KMAX * 4);
-    CK(cudaHostAlloc((void **)&D.route, 2 * KMAX * 4, cudaHostAllocMapped));
+    CK(cudaHostAlloc((void **)&D.route, 2 * RMAX * 4, cudaHostAllocMapped));
     CK(cudaHostAlloc((void **)&D.h_emb, (size_t)m->dim * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_emb, D.h_emb, 0));
     CK(cudaHostAlloc((void **)&D.h_lat, (size_t)m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_lat, D.h_lat, 0));
     CK(cudaHostAlloc((void **)&D.h_ti, KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&D.d_ti, D.h_ti, 0));
@@ -1597,7 +1598,7 @@ extern "C" int nc_cuda_init(NcModel *m, double cache_gb) {
     CK(cudaHostAlloc((void **)&D.stage, (size_t)KMAX * D.slot_bytes, 0));
     D.use = (uint32_t *)calloc((size_t)(m->nb + 1) * m->nexp, 4);
     { const char *e = getenv("NC_AHEAD"); AH.on = e ? atoi(e) : 0; }
-    if (AH.on) { AH.sc = dzero(m->dim); AH.G = dzero(1024); CK(cudaHostAlloc((void **)&AH.route, 2 * KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&AH.d_route, AH.route, 0)); }
+    if (AH.on) { AH.sc = dzero(m->dim); AH.G = dzero(1024); CK(cudaHostAlloc((void **)&AH.route, 2 * RMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&AH.d_route, AH.route, 0)); }
     hc_init(m);
     fprintf(stderr, "nemochonk cuda: dense %.2f GB on the card, %d expert slots (%.1f GB, %.0f%% of %d)\n",
             (dense0 - fr) / 1e9, D.nslots, D.nslots * (double)D.slot_bytes / 1e9, 100.0 * D.nslots / (nmoe * m->nexp), nmoe * m->nexp);
@@ -1646,9 +1647,13 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         hc_fetch(want, nm, HC.op); if (HC_det) for (int i = 0; i < nm; i++) hc_wait(want[i]);
         const int most = (int)ceil(nm * D.gpu_share - 1e-9);
         *ncpu = 0;
+        static const int pin1 = getenv("NC_HOST_PIN_FIRST") ? atoi(getenv("NC_HOST_PIN_FIRST")) : 0;   /* the card takes the ones in pinned RAM, which go to it as they are; the CPU the others, whose copy to the staging costs it as much as their product */
+        if (pin1) { int a[KMAX], b[KMAX], na = 0, nb = 0; for (int i = 0; i < nm; i++) if (hc_pinned(want[i]) && hc_ready(want[i])) a[na++] = i; else b[nb++] = i;
+            int m2[KMAX], w2[KMAX]; for (int i = 0; i < nm; i++) { const int j = i < na ? a[i] : b[i - na]; m2[i] = miss[j]; w2[i] = want[j]; }
+            for (int i = 0; i < nm; i++) { miss[i] = m2[i]; want[i] = w2[i]; } }
         for (int i = 0; i < nm; i++) {   /* in RAM already: the card's share, to stay if it outscores one there, else from a scratch slot */
             const int k = miss[i], ky = want[i]; int s = -1;
-            if (up < most && (hc_ready(ky) || D.next_free < D.nact)) {
+            if (up < most && (hc_ready(ky) || D.next_free < D.nact) && (!pin1 || (hc_pinned(ky) && hc_ready(ky)))) {
                 s = hc_card_victim(HC.score[ky] / 1.2);
                 if (s >= 0) {
                     if (D.slot_layer[s] >= 0) {
@@ -1656,7 +1661,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
                         if (!D.same_step) { const int r = hc_writeback(vk); if (r >= 0) HC.wbq.push_back({r, s}); }
                     }
                     D.slot_layer[s] = bi; D.slot_exp[s] = ids[k]; D.slot_used[s] = 1; D.slot_claim[s] = D.clock; d->slot_of[ids[k]] = s; HC.prom++;
-                } else if (HC.nscr < KMAX) { s = D.nslots + HC.nscr++; HC.scr++; }
+                } else if (HC.nscr < HC.mscr) { s = D.nslots + HC.nscr++; HC.scr++; }
             }
             if (s >= 0) { slot[k] = s; keep[nk++] = k; up++; } else on_cpu[(*ncpu)++] = k;
         }
@@ -1915,7 +1920,7 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             gemv(D.lat, D.sc, d->down);
         } else if (early) {
             gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, HC_sub ? KMAX : m->topk, m->rscale, m->rb_logit, m->topk);
+            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk + HC_sub, m->rscale, m->rb_logit, m->topk);
             gemv(D.lat, D.sc, d->down, EP_STORE, D.d_lat);
             if (AH.on) {
                 AH.next = ah_next(m, bi);
@@ -1962,13 +1967,13 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             if (D.q8 != 2) CK(cudaMemcpyAsync(D.h_lat, D.lat, (size_t)m->lat * 4, cudaMemcpyDeviceToHost, D.st));
             CK(cudaStreamSynchronize(D.st));
         } else { const double t = hc_now(); CK(cudaEventSynchronize(D.rt_ev)); HC.tr += hc_now() - t; }   /* the picks and the latent; the mixer and the shared expert still run */
-        int ids[KMAX]; TailW tw; for (int k = 0; k < m->topk; k++) { ids[k] = ((volatile int *)D.route)[k]; tw.w[k] = ((volatile float *)D.route)[KMAX + k]; }
-        rt_dump(0, bi, ids, tw.w, m->topk, m->topk); if (early && AH.on && AH.next >= 0) rt_dump(2, AH.next, (volatile int *)AH.route, (volatile float *)AH.route + KMAX, m->topk, m->topk);
+        int ids[KMAX]; TailW tw; for (int k = 0; k < m->topk; k++) { ids[k] = ((volatile int *)D.route)[k]; tw.w[k] = ((volatile float *)D.route)[RMAX + k]; }
+        rt_dump(0, bi, ids, tw.w, m->topk, m->topk); if (early && AH.on && AH.next >= 0) rt_dump(2, AH.next, (volatile int *)AH.route, (volatile float *)AH.route + RMAX, m->topk, m->topk);
         ExP p; int on_cpu[KMAX], ncpu = 0;
         for (int k = 0; k < m->topk; k++) D.use[(size_t)bi * m->nexp + ids[k]]++;
         int nhit = 0, dmiss[KMAX], dslot[KMAX], dnm = 0;
         const bool hf = D.hit_first && D.q8 == 2;
-        if (HC_sub && early) { HC_nalt = KMAX - m->topk; for (int j = 0; j < HC_nalt; j++) { HC_alt[j] = ((volatile int *)D.route)[m->topk + j]; HC_altw[j] = ((volatile float *)D.route)[KMAX + m->topk + j]; } }
+        if (HC_sub && early) { HC_nalt = HC_sub; for (int j = 0; j < HC_nalt; j++) { HC_alt[j] = ((volatile int *)D.route)[m->topk + j]; HC_altw[j] = ((volatile float *)D.route)[RMAX + m->topk + j]; } }
         const int ng = hf ? experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w, &nhit, dmiss, dslot, &dnm) : experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w);
         if (early && AH.on && AH.next >= 0 && HC.on) hc_ahead(AH.next, (volatile int *)AH.route, std::min(AH.on, m->topk));
         if (hf && ng) {   /* the hits run while the misses are staged and uploaded on the copy stream, then the misses */
@@ -2063,7 +2068,7 @@ static void tb_init(NcModel *m) {
         CK(cudaHostAlloc((void **)&b.h_lat, (size_t)m->lat * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.d_lat, b.h_lat, 0));
         CK(cudaHostAlloc((void **)&b.h_O, (size_t)KMAX * m->lat * 4, 0));
         CK(cudaHostAlloc((void **)&b.h_emb, (size_t)m->dim * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.d_emb, b.h_emb, 0));
-        CK(cudaHostAlloc((void **)&b.route_h, 2 * KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.route_d, b.route_h, 0));
+        CK(cudaHostAlloc((void **)&b.route_h, 2 * RMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.route_d, b.route_h, 0));
         CK(cudaHostAlloc((void **)&b.h_ti, KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.d_ti, b.h_ti, 0));
         CK(cudaHostAlloc((void **)&b.h_tv, KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&b.d_tv, b.h_tv, 0));
     }
@@ -2128,7 +2133,7 @@ static void experts_step(NcModel *m, int bi, int T) {
     std::vector<int> upl;   /* the slots this step uploads */
     for (int t = 0; t < T; t++) {
         TokE &e = E[t]; TokB &tb = TB[t];
-        for (int k = 0; k < m->topk; k++) { e.ids[k] = ((volatile int *)tb.route_h)[k]; e.tw.w[k] = ((volatile float *)tb.route_h)[KMAX + k]; }
+        for (int k = 0; k < m->topk; k++) { e.ids[k] = ((volatile int *)tb.route_h)[k]; e.tw.w[k] = ((volatile float *)tb.route_h)[RMAX + k]; }
         for (int k = 0; k < m->topk; k++) D.use[(size_t)bi * m->nexp + e.ids[k]]++;
         e.ncpu = 0; e.nhit = 0; e.dnm = 0;
         D.same_step = t > 0;
@@ -2925,7 +2930,7 @@ __global__ void k_kvput_b(KT *kc, KT *vc, const float *P, int ldp, int qd, int k
 /* a token's picks summed with their weights, the latent RMSNorm; a block a token */
 __global__ void k_ex_tail_b(const float *O, const float *route, const float *nw, float *lat2, int L, int K, float eps) {
     __shared__ float red[32];
-    const int t = blockIdx.x; const float *w = route + (size_t)t * 2 * KMAX + KMAX; const float *Ot = O + (size_t)t * K * L; float *l2 = lat2 + (size_t)t * L;
+    const int t = blockIdx.x; const float *w = route + (size_t)t * 2 * RMAX + RMAX; const float *Ot = O + (size_t)t * K * L; float *l2 = lat2 + (size_t)t * L;
     float ss = 0.f;
     for (int d = threadIdx.x; d < L; d += blockDim.x) { float a = 0.f; for (int k = 0; k < K; k++) { const float v = w[k]; if (v != 0.f) a += v * Ot[(size_t)k * L + d]; }   /* a pick left out (NC_HOST_SKIP): its row was never written */
         l2[d] = a; ss += a * a; }
@@ -3025,7 +3030,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
         e = getenv("NC_PRING"); PF.Rmax = PF.R = e ? atoi(e) : 64; if (PF.R < 1) PF.Rmax = PF.R = 1;
         e = getenv("NC_PROWS"); PF.Rcap = e ? atoi(e) : 16384; if (PF.Rcap < PF.C * K) PF.Rcap = PF.C * K;
         CK(cudaHostAlloc((void **)&PF.h_emb, (size_t)PF.C * Dm * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_emb, PF.h_emb, 0));
-        CK(cudaHostAlloc((void **)&PF.h_route, (size_t)PF.route_n * 2 * KMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_route, PF.h_route, 0));
+        CK(cudaHostAlloc((void **)&PF.h_route, (size_t)PF.route_n * 2 * RMAX * 4, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.d_route, PF.h_route, 0));
         const size_t NE = (size_t)PF.route_n * K;
         PF.plan_bytes = 8 * NE + 16 * (NE + m->nexp) + 32 * (size_t)m->nexp + 256;
         CK(cudaHostAlloc((void **)&PF.h_plan, PF.plan_bytes, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void **)&PF.m_plan, PF.h_plan, 0));
@@ -3161,7 +3166,7 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
             if (B->ffn != 'E') continue;
             /* the routed experts over the super-chunk */
             gemm_b(PF.G, PF.sc, d->gate, ns);
-            k_route<<<ns, 512, 0, D.st>>>(PF.G, d->bias, PF.d_route, m->nexp, K, m->rscale, m->rb_logit);
+            k_route<<<ns, 512, 0, D.st>>>(PF.G, d->bias, PF.d_route, m->nexp, ns <= HC_skrows ? K + HC_sub : K, m->rscale, m->rb_logit, K);
             gemm_b(PF.lat, PF.sc, d->down, ns);
             { const int n32 = ns * m->lat / 32;
               if (D.gemm_tc) k_q8<<<(n32 + 7) / 8, 256, 0, D.st>>>(PF.lat, n32 * 32, PF.lq, PF.ls, PF.lsum);
@@ -3201,26 +3206,34 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
                 }
             }
             { const double a = pf_now(); CK(cudaStreamSynchronize(D.st)); PF.t_sync += pf_now() - a; }
-            const double tplan = pf_now(); rt_dump(1, bi, (volatile int *)PF.h_route, (volatile float *)PF.h_route + KMAX, ns * K, 2 * KMAX);
+            const double tplan = pf_now(); rt_dump(1, bi, (volatile int *)PF.h_route, (volatile float *)PF.h_route + RMAX, ns * K, 2 * RMAX);
             const int ent = ns * K;
             std::vector<std::vector<int>> by((size_t)m->nexp);
             for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) {
-                const int e = ((volatile int *)PF.h_route)[t * 2 * KMAX + k];
+                const int e = ((volatile int *)PF.h_route)[t * 2 * RMAX + k];
                 by[e].push_back(t * K + k); D.use[(size_t)bi * m->nexp + e]++;
             }
             std::vector<int> later;
             if (HC.on && HC_skip > 0 && ns <= HC_skrows) {   /* NC_HOST_SKIP, a few tokens: an expert still on the drive that every row picks in its tail, within each row's weight */
-                volatile float *rw = PF.h_route; std::vector<double> all((size_t)ns, 0.), out((size_t)ns, 0.); std::vector<std::pair<double, int>> c;
-                for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) all[t] += rw[t * 2 * KMAX + KMAX + k];
+                volatile float *rw = PF.h_route; std::vector<double> all((size_t)ns, 0.), out((size_t)ns, 0.); std::vector<std::pair<double, int>> c; std::vector<int> gone;
+                for (int t = 0; t < ns; t++) for (int k = 0; k < K; k++) all[t] += rw[t * 2 * RMAX + RMAX + k];
                 for (int e = 0; e < m->nexp; e++) if (!by[e].empty()) {
-                    double w = 0; bool tail = true; for (int r : by[e]) { w += rw[r / K * 2 * KMAX + KMAX + r % K]; tail &= r % K >= HC_skip; HC_rank[r % K] += rw[r / K * 2 * KMAX + KMAX + r % K]; }
+                    double w = 0; bool tail = true; for (int r : by[e]) { w += rw[r / K * 2 * RMAX + RMAX + r % K]; tail &= r % K >= HC_skip; HC_rank[r % K] += rw[r / K * 2 * RMAX + RMAX + r % K]; }
                     HC_npick += (long long)by[e].size(); HC_wall += w; if (tail && d->slot_of[e] < 0 && pre_at[e] < 0 && !hc_ready(bi * m->nexp + e)) c.push_back({w, e}); }
                 std::sort(c.begin(), c.end());
                 for (auto &x : c) {
-                    bool fits = true; for (int r : by[x.second]) fits &= out[r / K] + rw[r / K * 2 * KMAX + KMAX + r % K] <= HC_skmax * all[r / K];
+                    bool fits = true; for (int r : by[x.second]) fits &= out[r / K] + rw[r / K * 2 * RMAX + RMAX + r % K] <= HC_skmax * all[r / K];
                     if (!fits) continue;
-                    for (int r : by[x.second]) { volatile float &w = rw[r / K * 2 * KMAX + KMAX + r % K]; out[r / K] += w; w = 0.f; HC_nskip++; }
-                    HC_wskip += x.first; hc_touch(bi * m->nexp + x.second, ns > 16 ? std::min(1.0, 0.02 * (double)by[x.second].size()) : 1.0); by[x.second].clear(); later.push_back(bi * m->nexp + x.second);
+                    for (int r : by[x.second]) { volatile float &w = rw[r / K * 2 * RMAX + RMAX + r % K]; out[r / K] += w; w = 0.f; HC_nskip++; if (HC_sub) gone.push_back(r); }
+                    const bool back = HC_skread <= 0 || HC.score[bi * m->nexp + x.second] >= HC_skread * HC.inc;
+                    HC_wskip += x.first; hc_touch(bi * m->nexp + x.second, ns > 16 ? std::min(1.0, 0.02 * (double)by[x.second].size()) : 1.0); by[x.second].clear(); if (back) later.push_back(bi * m->nexp + x.second);
+                }
+                std::sort(gone.begin(), gone.end());   /* NC_HOST_SUB: a row's next picks that are at hand, or read for another row, in their place */
+                for (size_t i = 0, j = 0; i < gone.size(); i++) {
+                    const int t = gone[i] / K; if (!i || gone[i - 1] / K != t) j = K;
+                    for (; j < K + HC_sub; j++) { const int a = ((volatile int *)PF.h_route)[t * 2 * RMAX + j]; if (!by[a].empty() || d->slot_of[a] >= 0 || pre_at[a] >= 0 || hc_ready(bi * m->nexp + a)) break; }
+                    if (j >= K + HC_sub) continue;
+                    by[((volatile int *)PF.h_route)[t * 2 * RMAX + j]].push_back(gone[i]); rw[t * 2 * RMAX + RMAX + gone[i] % K] = rw[t * 2 * RMAX + RMAX + j]; HC_nsub++; j++;
                 }
             }
             std::vector<char> late((size_t)m->nexp, 0);   /* still being read: after the ones in RAM */
@@ -3380,7 +3393,7 @@ static void res_on(NcModel *m) {
     if (D.next_free < D.nact) D.next_free = D.nact;
     std::vector<int> tab(n, 0);
     for (int i = 0; i < nbm; i++) if (m->b[i].ffn == 'E') for (int e = 0; e < m->nexp; e++) tab[(size_t)i * m->nexp + e] = D.b[i].slot_of[e];
-    if (!D.stab) { D.stab = (int *)dmalloc(n * 4); D.rdev = dzero(2 * KMAX); }
+    if (!D.stab) { D.stab = (int *)dmalloc(n * 4); D.rdev = dzero(2 * RMAX); }
     CK(cudaMemcpy(D.stab, tab.data(), n * 4, cudaMemcpyHostToDevice));
     D.res = 1;
 }

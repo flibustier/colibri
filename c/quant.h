@@ -1555,6 +1555,38 @@ static void matmul_mxfp4_i8_pre(float *y, const int8_t *xq, const float *xsc,
                                 const uint8_t *q4, const uint8_t *e8s,
                                 int S, int I, int O){
     int rb=I/2, ng=I/32;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    if(S==1 && I%512==0){
+        /* two groups (64 columns) a dot: the doubled e2m1 values + 12 are unsigned, so vpdpbusd takes them as they are and
+         * 12 times the row's own sums (one vector a step, the same for every output) comes off; a ue8m0 exponent is
+         * the float's bits, sixteen groups' scales at once. The same integers as the paths below, to the last one */
+        int32_t off[I/4]; float fs[ng];
+        for(int i=0;i<I;i+=4) off[i/4]=12*((int)xq[i]+xq[i+1]+xq[i+2]+xq[i+3]);
+        for(int g=0;g<ng;g++) fs[g]=0.5f*xsc[g];
+        #pragma omp parallel for schedule(static)
+        for(int o=0;o<O;o++){
+            const uint8_t *w=q4+(int64_t)o*rb, *scl=e8s+(int64_t)o*ng;
+            const __m512i lut=_mm512_broadcast_i32x4(_mm_setr_epi8(12,13,14,15,16,18,20,24,12,11,10,9,8,6,4,0)), m4=_mm512_set1_epi8(0x0F);
+            const __m512i two=_mm512_set1_epi32(2);
+            __m512 a0=_mm512_setzero_ps(), a1=a0;
+            for(int g=0;g<ng;g+=16){
+                const __m512 sc=_mm512_mul_ps(_mm512_loadu_ps(fs+g),_mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(scl+g))),23)));
+                __m512i ix=_mm512_setr_epi32(0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1);
+                for(int k=0;k<8;k++){
+                    const int c=(g+2*k)*32;
+                    const __m512i v=_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i*)(w+c/2)));
+                    const __m512i wu=_mm512_shuffle_epi8(lut,_mm512_and_si512(_mm512_or_si512(v,_mm512_slli_epi16(v,4)),m4));
+                    const __m512i d=_mm512_sub_epi32(_mm512_dpbusd_epi32(_mm512_setzero_si512(),wu,_mm512_loadu_si512(xq+c)),_mm512_loadu_si512(off+c/4));
+                    const __m512 f=_mm512_cvtepi32_ps(d), z=_mm512_permutexvar_ps(ix,sc);
+                    if(k&1) a1=_mm512_fmadd_ps(f,z,a1); else a0=_mm512_fmadd_ps(f,z,a0);
+                    ix=_mm512_add_epi32(ix,two);
+                }
+            }
+            y[o]=_mm512_reduce_add_ps(_mm512_add_ps(a0,a1));
+        }
+        return;
+    }
+#endif
     #pragma omp parallel for schedule(static)
     for(int o=0;o<O;o++){
         const uint8_t *w=q4+(int64_t)o*rb;
