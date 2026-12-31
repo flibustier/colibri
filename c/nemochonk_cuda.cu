@@ -3064,7 +3064,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     /* borrow the pool's tail: its experts out, the hand kept off it; the
      * super-chunk halved until the workspace takes at most half the pool */
     size_t need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
-    while (need > (size_t)D.nslots * D.slot_bytes / 2 && PF.N > PF.C) {
+    static const double pool = getenv("NC_PF_POOL") ? atof(getenv("NC_PF_POOL")) / 100 : 0.5;   /* NC_PF_POOL=percent: more of a small pool, when the experts are in RAM or on the drives: a longer super-chunk reads them once */
+    while (need > (size_t)(std::min(pool, (double)(D.nslots - m->topk) / D.nslots) * D.nslots) * D.slot_bytes && PF.N > PF.C) {
         PF.N = std::max(PF.C, (PF.N / 2 + PF.C - 1) / PF.C * PF.C); PF.Rcap = std::max(PF.Rcap / 2, std::max(PF.N, PF.C * K));
         need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
     }
@@ -3358,8 +3359,8 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     if (HC.on) { HC.scan = -1; hc_refill(); }
     if (D.res_want) res_on(m);   /* every expert resident: the borrowed ones back now */
     if (getenv("NC_PF_LOG")) hc_stats();
-    if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed, %lld groups resident, %lld through the ring (%lld staged ahead, %lld few-row ones on the CPU in %.2f s); host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
-                                     PF.wslots, PF.hits, PF.ring_n, PF.ahead, PF.cpu_ex, PF.t_cpu, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
+    if (getenv("NC_PF_LOG")) fprintf(stderr, "nemochonk cuda: prefill %d slots borrowed for pieces of %d tokens, %lld groups resident, %lld through the ring (%lld staged ahead, %lld few-row ones on the CPU in %.2f s); host: routing wait %.2f s, plan %.2f s, ring wait %.2f s, staging %.2f s\n",
+                                     PF.wslots, PF.N, PF.hits, PF.ring_n, PF.ahead, PF.cpu_ex, PF.t_cpu, PF.t_sync, PF.t_plan, PF.t_wait, PF.t_copy);
 }
 
 /* the routing history (as .coli_usage): a count a block and expert,
