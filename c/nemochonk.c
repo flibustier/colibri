@@ -1391,7 +1391,9 @@ static int serve_read(int cuda, const int *ids, int i, int to, float *lg, int K,
 #ifdef NC_CUDA
     const char *e = getenv("NC_PREFILL");
     if (cuda && to - i > 8 && (!e || atoi(e))) {
-        const int CH = 8192;
+        /* (NC_PSUPER past it: pieces as long. With the experts on the drives a piece reads nearly all of them, however long it is; a
+         * CANCEL waits for its end) */
+        const char *ps = getenv("NC_PSUPER"); const int CH = ps && atoi(ps) > 8192 ? atoi(ps) : 8192;
         while (i < to && !(*cancelled = serve_poll_cancel(prof, id))) {
             nc_cuda_prefill(&M, ids + i, to - i < CH ? to - i : CH);
             if (M.pos == i) break;

@@ -1406,7 +1406,7 @@ __global__ void k_kvput(KT *kc, KT *vc, const float *kn, const float *vn, int po
 }
 
 /* the router: sigmoid, the bias for the choice (on the scores, or on the logits), top k by the biased keys, weights the unbiased scores normalized */
-__global__ void k_route(const float *lg, const float *bias, float *out, int E, int K, float scale, int logit, int Kn = 0) {   /* Kn: the weights sum to scale over the first Kn picks (all) */
+__global__ void k_route(const float *lg, const float *bias, float *out, int E, int K, float scale, int logit, int Kn) {   /* Kn: the weights sum to scale over the first Kn picks (all) */
     COLI_PDL_WAIT();
     __shared__ float key[1024], sco[1024], bv[32]; __shared__ int bi[32], pick[RMAX];
     const int tid = threadIdx.x;
@@ -2724,10 +2724,10 @@ static void forward_res(NcModel *m, int K) {
             const int NG = d->gate.O, ND = d->down.O;
             coli_launch(k_route_down<12, 3>, (NG + ND + 7) / 8, 256, (size_t)d->gate.I * 4, D.st, (const float *)D.sc, (const uint16_t *)d->gbf, NG,
                         d->down.q, d->down.s, ND, D.G2, D.lat, d->gate.I);
-            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit);
+            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit, 0);
         } else {
             gemv(D.G2, D.sc, d->gate);
-            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit);
+            coli_launch(k_route, 1, 512, 0, D.st, (const float *)D.G2, (const float *)d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit, 0);
             gemv(D.lat, D.sc, d->down);
         }
         ex_raw(m, bi, gg_res(m, bi, D.rdev), D.lat, D.H, D.O, m->topk);
@@ -2744,7 +2744,7 @@ static void forward_res(NcModel *m, int K) {
         if (B->ffn == 'E' && D.ov) { if (B->mixer == 'M') routed(bi); }   /* (an attention block's at its post: its graph) */
         else if (B->ffn == 'E') {
             gemv(D.G, D.sc, d->gate);
-            coli_launch(k_route, 1, 512, 0, D.st, D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit); pmark(15);
+            coli_launch(k_route, 1, 512, 0, D.st, D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit, 0); pmark(15);
             gemv(D.lat, D.sc, d->down); pmark(2);
         }
         if (B->mixer == 'M') {
@@ -2857,51 +2857,78 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         p.n1 = n1; p.o1 = o1; p.n2 = n2; p.o2 = o2;
         k_res<<<1, 1024, 0, D.st>>>(D.S, D.U, p, Dm);
     };
+    static const int gdp4 = !(getenv("NC_GDP4") && !atoi(getenv("NC_GDP4"))) && m->gdk == 128 && m->gdv == 64 && m->gnh == 3;
+    /* NC_MISS_OV (1): the routed experts of a step that waits for the host on a stream of their own, from the moment their picks
+     * and their latent are known: the card runs them beside the mixer and the shared expert, not after. They read the block's
+     * input and write lat2 alone; up adds it in after both */
+    static const int mov = !(getenv("NC_MISS_OV") && !atoi(getenv("NC_MISS_OV")));
+    static cudaStream_t ms; static cudaEvent_t mj; if (mov && !ms) { CK(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&mj, cudaEventDisableTiming)); }
+    /* NC_MISS_GRAPH (1): a block's launches that are the same at every step (the last one's up, the norms, the router, down; then
+     * the mixer, its output, the shared expert) captured once into graphs, two a block: a launch costs the host microseconds, and
+     * more where the driver is reached through a virtual machine (WSL) */
+    static const int mg = !(getenv("NC_MISS_GRAPH") && !atoi(getenv("NC_MISS_GRAPH"))) && !D.res;
+    static std::vector<cudaGraphExec_t> GX; if (mg && GX.empty()) GX.assign((size_t)2 * m->nb, nullptr);
+    auto seg = [&](int gi, bool can, auto &&body) {
+        if (!can) { body(); return; }
+        if (!GX[gi]) {
+            cudaGraph_t g; CK(cudaStreamBeginCapture(D.st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(D.st, &g));
+            CK(cudaGraphInstantiate(&GX[gi], g, 0)); CK(cudaGraphDestroy(g));
+        }
+        CK(cudaGraphLaunch(GX[gi], D.st));
+    };
+    const DBlock *up = nullptr;   /* the block whose experts' sum is still to go through its up into U */
     for (int bi = 0; bi < m->nb; bi++) {
         Block *B = &m->b[bi]; DBlock *d = &D.b[bi];
         /* the mixer's read (and the shortcut's) after the previous block's write */
         const float *pw = nullptr, *pr = nullptr;
         if (bi) { Block *P = &m->b[bi - 1]; if (P->ffn) { pw = P->wr_ffn; pr = P->rt_ffn; } else { pw = P->wr_att; pr = P->rt_att; } }
-        res(bi > 0, pw, pr, B->rd_att, d->att_norm, D.x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, D.sc);
         /* the routed experts read the block's input, before the mixer writes (the shortcut MoE): their picks and their
          * latent first, so the host learns them while the card runs the mixer, and stages and uploads the misses on the
          * copy stream and computes its share meanwhile (not a guess: the
          * picks themselves). NC_EARLY=0: after the mixer, the stream drained before the picks are read */
         const bool early = D.early && B->ffn == 'E' && D.hit_first && D.q8 == 2;
         const bool resd = D.res && B->ffn == 'E';
-        if (resd) {
-            gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit);
-            gemv(D.lat, D.sc, d->down);
-        } else if (early) {
-            gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk + HC_sub, m->rscale, m->rb_logit, m->topk);
-            gemv(D.lat, D.sc, d->down, EP_STORE, D.d_lat);
-            if (AH.on) {
-                AH.next = ah_next(m, bi);
-                if (AH.next >= 0) {
+        const bool gr = mg && !resd && (B->ffn != 'E' || early);
+        if (AH.on && early) AH.next = ah_next(m, bi);
+        seg(2 * bi, gr, [&] {
+            if (up) gemv(D.U, D.lat2, up->up, EP_ADD);
+            res(bi > 0, pw, pr, B->rd_att, d->att_norm, D.x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, D.sc);
+            if (resd) {
+                gemv(D.G, D.sc, d->gate);
+                k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, D.rdev, m->nexp, m->topk, m->rscale, m->rb_logit, 0);
+                gemv(D.lat, D.sc, d->down);
+            } else if (early) {
+                gemv(D.G, D.sc, d->gate);
+                k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk + HC_sub, m->rscale, m->rb_logit, m->topk);
+                gemv(D.lat, D.sc, d->down, EP_STORE, D.d_lat);
+                if (AH.on && AH.next >= 0) {
                     const Block *N = &m->b[AH.next]; const DBlock *dn = &D.b[AH.next];
                     res(0, nullptr, nullptr, N->rd_sc, dn->sc_norm, AH.sc, nullptr, nullptr, nullptr);
-                    gemv(AH.G, AH.sc, dn->gate); k_route<<<1, 512, 0, D.st>>>(AH.G, dn->bias, AH.d_route, m->nexp, m->topk, m->rscale, m->rb_logit);
+                    gemv(AH.G, AH.sc, dn->gate); k_route<<<1, 512, 0, D.st>>>(AH.G, dn->bias, AH.d_route, m->nexp, m->topk, m->rscale, m->rb_logit, 0);
                 }
             }
-            CK(cudaEventRecord(D.rt_ev, D.st));
-        }
-        if (B->mixer == 'M') {
-            gemv(D.P, D.x, d->qkvg); gemv(D.G, D.x, d->gates);
-            GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
-            k_gdp<<<m->gH, 256, 0, D.st>>>(D.P, D.G, D.Y, g);
+        });
+        up = nullptr;
+        if (early && !resd) CK(cudaEventRecord(D.rt_ev, D.st));
+        if (B->mixer != 'M') { gemv(D.P, D.x, d->qkv); attn_tok(m, B, d, D.x, D.P, D.Y); }   /* (by the position: not in a graph) */
+        seg(2 * bi + 1, gr, [&] {
+            if (B->mixer == 'M') {
+                gemv(D.P, D.x, d->qkvg); gemv(D.G, D.x, d->gates);
+                GdpP g = {d->qconv, d->kconv, d->vconv, d->A, d->dtb, d->onorm, d->hq, d->hk, d->hv, d->st, m->gH, m->gdk, m->gdv, m->gnh, B->wq.O, B->wk.O, B->wv.O, m->eps, m->gmin};
+                if (gdp4) k_gdp4<<<m->gH, 256, 0, D.st>>>(D.P, D.G, D.Y, g); else k_gdp<<<m->gH, 256, 0, D.st>>>(D.P, D.G, D.Y, g);
+            }
             gemv(D.U, D.Y, d->wo);
-        } else {
-            gemv(D.P, D.x, d->qkv);
-            attn_tok(m, B, d, D.x, D.P, D.Y);
-            gemv(D.U, D.Y, d->wo);
-        }
-        if (!B->ffn) continue;
-        res(1, B->wr_att, B->rt_att, B->rd_ffn, d->ffn_norm, D.x, nullptr, nullptr, nullptr);
-        if (B->ffn == '-') { gemv(D.P, D.x, d->w1, EP_RELU2C); gemv(D.U, D.P, d->w2); continue; }
+            if (!B->ffn) return;
+            res(1, B->wr_att, B->rt_att, B->rd_ffn, d->ffn_norm, D.x, nullptr, nullptr, nullptr);
+            if (B->ffn == '-') { gemv(D.P, D.x, d->w1, EP_RELU2C); gemv(D.U, D.P, d->w2); return; }
+            if (!early && !resd) {
+                gemv(D.G, D.sc, d->gate);
+                k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale, m->rb_logit, 0);
+            }
+            gemv(D.P, D.x, d->sw1, EP_RELU2C); gemv(D.U, D.P, d->sw2);   /* the shared expert while the host waits for the picks */
+        });
+        if (!B->ffn || B->ffn == '-') continue;
         if (resd) {
-            gemv(D.P, D.x, d->sw1, EP_RELU2C); gemv(D.U, D.P, d->sw2);
             ResX rx = {D.stab + (size_t)bi * m->nexp, D.slots, D.slot_bytes, (size_t)m->einter * (m->lat / 2), 0, 0};
             rx.w2o = rx.s1o + (size_t)m->einter * (m->lat / 32); rx.s2o = rx.w2o + (size_t)m->lat * (m->einter / 2);
             if (D.graw) ex_raw(m, bi, gg_res(m, bi, D.rdev), D.lat, D.H, D.O, m->topk);
@@ -2916,11 +2943,6 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
             continue;
         }
         if (!early) {
-            gemv(D.G, D.sc, d->gate);
-            k_route<<<1, 512, 0, D.st>>>(D.G, d->bias, route, m->nexp, m->topk, m->rscale, m->rb_logit);
-        }
-        gemv(D.P, D.x, d->sw1, EP_RELU2C); gemv(D.U, D.P, d->sw2);   /* the shared expert while the host waits for the picks */
-        if (!early) {
             gemv(D.lat, D.sc, d->down, EP_STORE, D.q8 == 2 ? D.d_lat : nullptr);
             if (D.q8 != 2) CK(cudaMemcpyAsync(D.h_lat, D.lat, (size_t)m->lat * 4, cudaMemcpyDeviceToHost, D.st));
             CK(cudaStreamSynchronize(D.st));
@@ -2934,6 +2956,8 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         if (HC_sub && early) { HC_nalt = HC_sub; for (int j = 0; j < HC_nalt; j++) { HC_alt[j] = ((volatile int *)D.route)[m->topk + j]; HC_altw[j] = ((volatile float *)D.route)[RMAX + m->topk + j]; } }
         const int ng = hf ? experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w, &nhit, dmiss, dslot, &dnm) : experts_in(m, bi, ids, p, on_cpu, &ncpu, tw.w);
         if (early && AH.on && AH.next >= 0 && HC.on && !HC.dry) hc_ahead(AH.next, (volatile int *)AH.route, std::min(AH.on, m->topk));
+        const bool ov = mov && early;
+        if (ov) { std::swap(D.st, ms); CK(cudaStreamWaitEvent(D.st, D.rt_ev, 0)); }
         if (hf && ng) {   /* the hits run while the misses are staged and uploaded on the copy stream, then the misses */
             auto run = [&](int g0, int g1) {
                 if (g1 <= g0) return;
@@ -2970,9 +2994,11 @@ extern "C" void nc_cuda_forward(NcModel *m, int tok, float *logits, int K, int *
         }
         nc_promote(m, bi, ids, on_cpu, ncpu);
         k_ex_tail<<<1, 768, 0, D.st>>>(D.O, tw, d->renorm, D.lat2, m->lat, m->topk, m->eps);
-        gemv(D.U, D.lat2, d->up, EP_ADD);
-        CK(cudaEventRecord(D.moe_ev, D.st));
+        if (ov) { CK(cudaEventRecord(D.moe_ev, D.st)); CK(cudaEventRecord(mj, D.st)); std::swap(D.st, ms); CK(cudaStreamWaitEvent(D.st, mj, 0)); }
+        if (!ov) CK(cudaEventRecord(D.moe_ev, D.st));
+        up = d;   /* with the next block's first launches */
     }
+    if (up) gemv(D.U, D.lat2, up->up, EP_ADD);
     Block *L = &m->b[m->nb - 1];
     res(1, L->ffn ? L->wr_ffn : L->wr_att, L->ffn ? L->rt_ffn : L->rt_att, m->rd_out, D.norm, D.x, nullptr, nullptr, nullptr);
     if (D.scr_on && !logits && K <= KMAX) {
@@ -3188,7 +3214,7 @@ extern "C" void nc_cuda_forward_t(NcModel *m, const int *toks, int T, int K, int
         for (int t = 0; t < T; t++) res(t, bi > 0, pw, pr, B->rd_att, d->att_norm, TB[t].x, B->ffn == 'E' ? B->rd_sc : nullptr, d->sc_norm, TB[t].sc);
         const bool moe = B->ffn == 'E';
         if (moe) {   /* every token's picks and latent first (the decode's early routing) */
-            for (int t = 0; t < T; t++) { gemv(TB[t].G, TB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit); }
+            for (int t = 0; t < T; t++) { gemv(TB[t].G, TB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit, 0); }
             gemvT(T, latv, scv, d->down, EP_STORE, dlatv);
             CK(cudaEventRecord(D.rt_ev, D.st));
         }
@@ -3271,7 +3297,7 @@ extern "C" int nc_cuda_mtp(NcModel *m, const int *toks, int T, int pos0) {
     }
     gemvT(T, yv, catv, D.mlin);
     for (int t = 0; t < T; t++) nrm(MB[t].y, d->att_norm, MB[t].x, d->sc_norm, MB[t].sc);
-    for (int t = 0; t < T; t++) { gemv(TB[t].G, MB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit); }
+    for (int t = 0; t < T; t++) { gemv(TB[t].G, MB[t].sc, d->gate); k_route<<<1, 512, 0, D.st>>>(TB[t].G, d->bias, TB[t].route_d, m->nexp, m->topk, m->rscale, m->rb_logit, 0); }
     gemvT(T, latv, scv, d->down, EP_STORE, dlatv);
     CK(cudaEventRecord(D.rt_ev, D.st));
     gemvT(T, Pv, xv, d->qkv);
@@ -3311,7 +3337,7 @@ extern "C" void nc_cuda_state(NcModel *m, int op) {
     if (op == 5 || op == 6) {   /* (NC_PF_WARM) a prompt nobody asked: with the RAM cache it runs on what is there, and leaves the history and the scores as they were */
         const size_t n = (size_t)(m->nb + 1) * m->nexp;
         if (HC.on && op == 5) { had.assign(D.use, D.use + n); HC.dry = true; }
-        if (HC.on && op == 6 && HC.dry) { memcpy(D.use, had.data(), n * 4); HC.dry = false; HC_nskip = HC_npick = 0; HC_wskip = HC_wall = 0; memset(HC_rank, 0, sizeof HC_rank); }
+        if (HC.on && op == 6 && HC.dry) { memcpy(D.use, had.data(), n * 4); HC.dry = false; HC_nskip = HC_npick = HC_nsub = 0; HC_wskip = HC_wall = 0; memset(HC_rank, 0, sizeof HC_rank); }
         return;
     }
     static float **keep = nullptr;
@@ -5096,8 +5122,11 @@ extern "C" void nc_cuda_prefill(NcModel *m, const int *toks, int n) {
     size_t need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
     static const double pool = getenv("NC_PF_POOL") ? atof(getenv("NC_PF_POOL")) / 100 : 0.5;   /* NC_PF_POOL=percent: more of a small pool, when the experts are in RAM or on the drives: a longer super-chunk reads them once */
     const size_t cap = D.packed ? D.pws_bytes : D.fit ? D.fit_bytes / 2 : (size_t)(std::min(pool, (double)(D.nslots - m->topk) / D.nslots) * D.nslots) * D.slot_bytes;
-    while (need > cap && PF.N > PF.C) {
-        PF.N = std::max(PF.C, (PF.N / 2 + PF.C - 1) / PF.C * PF.C); PF.Rcap = std::max(PF.Rcap / 2, std::max(PF.N, PF.C * K));
+    /* with the RAM cache a pass over the layers reads nearly every expert from the drives again: as few pieces as fit (the prompt in
+     * 2, 3, 4 ... equal ones), not half and half again */
+    for (int k = (n + PF.N - 1) / PF.N + 1, rc = PF.Rcap; need > cap && PF.N > PF.C; k++) {
+        PF.N = HC.on ? std::max(PF.C, std::min(PF.N - PF.C, ((n + k - 1) / k + PF.C - 1) / PF.C * PF.C)) : std::max(PF.C, (PF.N / 2 + PF.C - 1) / PF.C * PF.C);
+        PF.Rcap = std::max(HC.on ? rc / k : PF.Rcap / 2, std::max(PF.N, PF.C * K));
         need = pf_layout(m, nullptr, maxo, maxI, maxY, maxQ);
     }
     PF.wslots = D.packed ? 0 : (int)((need + D.slot_bytes - 1) / D.slot_bytes);

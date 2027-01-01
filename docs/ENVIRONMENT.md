@@ -1370,6 +1370,18 @@ Read **only** by `c/mimo.c` (and `MIMO_MAX_IMAGE_TOKENS` by the gateway). See [m
 | `NC_GPU_SHARE` | measured | The share of a step's missing experts computed on the card (the rest on the CPU while it waits). Unset: from the host-to-card link measured at start (0.29-0.35 on PCIe gen4 x8). |
 | `NC_GG_HOSTMX` | 0 | GGUF experts already in the card's form: 1 reorders them on the host at load instead of on the card. |
 | `NC_CPU_Q8` | 1 | The snapshot's MXFP4 experts a decode step leaves to the CPU: their activations in int8, a scale a group of 32, as the card's kernels take them, a block's experts in one parallel region a projection. 0: in float, expert by expert. |
+| `NC_HOST_GB` | 0 (off) | CUDA on Linux: the routed experts' own cache in RAM, so many GB, in place of the page cache (c/nemochonk_hostcache.h): read whole with O_DIRECT, the RAM and the card holding different ones, both kept by one decayed count of uses. |
+| `NC_HOST_PIN_GB`, `NC_HOST_PIN_FIRST`, `NC_HOST_DIRECT` | 12, 0, 1 | The part of it page-locked; 1: the card takes the misses that are there, the CPU the others; 0: a prompt's experts staged even when they are there. |
+| `NC_HOST_PARTS`, `NC_HOST_IO`, `NC_HOST_HALF`, `NC_HOST_FULL` | 4, 12, 35, 24 | The reads an expert is cut in, the reading threads, the uses' half-life in tokens, the picks an expert from which a prompt's layer is read whole ahead. |
+| `NC_HOST_SKIP`, `NC_HOST_SKIP_MAX`, `NC_HOST_SKIP_ROWS`, `NC_HOST_SKIP_READ` | 0 (off), 0.2, 512, 0 | Not exact: a pick from this rank on still on the drive is left out of the token, within this part of the layer's weight, also in prompts up to so many tokens; read for the next ones when its decayed uses reach the last. |
+| `NC_HOST_SUB`, `NC_HOST_SUB_CARD` | 0, 0 | The pick left out replaced by the first at hand of the router's so many next ones; 1: of those on the card. |
+| `NC_HOST_CHECK`, `NC_HOST_DET`, `NC_HOST_RANKS` | off | Measures: every expert used against the file's bytes; the reads waited for, so a run repeats; the weight a rank. |
+| `NC_MIRROR_FILE`, `NC_MIRROR_FROM`, `NC_MIRROR_MAKE` | none | The RAM cache's second drive: a file with the last parts of every expert, the first part in it, and the path to write it to (then stops). |
+| `NC_AHEAD` | 0 | The next block's likely picks, so many, read a block early. |
+| `NC_CARD_FREE_GB` | 1 | What the expert slots leave free on the card. |
+| `NC_PF_POOL` | 50 | The percent of the slots a prompt's workspace may borrow: more, and a long prompt goes through the layers in fewer pieces. |
+| `NC_MISS_OV`, `NC_MISS_GRAPH` | 1, 1 | A step that waits for the host: its experts on a stream beside the mixer; its launches that never change in graphs. |
+| `NC_NLL`, `NC_NLL_PIECE`, `NC_ROUTE_DUMP` | off | Measures: the text's own tokens from this one on, their mean -log p; the text before in pieces; every routing to a file. |
 | `NC_FREE_ALL` | 1 | Every missing expert to the card while a slot is still free (before the pool fills); 0: NC_GPU_SHARE from the first step. |
 | `NC_HIT_FIRST` | 1 | Decode: the experts already on the card run first, the missing ones while they arrive. 0: in the routing's order. |
 | `NC_EARLY` | 1 | Decode: a MoE block's picks are made before its mixer (the shortcut expert reads the block's input), so the missing experts load during the mixer. 0: after it. |
