@@ -92,6 +92,18 @@ static int hc_victim(bool pinned, double below = 1e300) {
     }
     return -1;
 }
+/* no slot to reuse: the warm start fills the whole RAM behind the requests, and a slot waiting for its read cannot be taken. One
+ * whose read has not begun gives its place to an expert wanted now, the lowest score first; its pieces still in the queue find
+ * nothing to do. Without it the expert was read through the file's mapping, a page at a time (0.1 GB/s from two drives) */
+static long long HC_ncut, HC_nmap;
+static int hc_cut() {
+    const int all = (1 << HC.parts) - 1;
+    for (;;) {
+        int b = -1; for (int s = 0; s < HC.n; s++) if (HC.key[s] >= 0 && HC.hold[s] < HC.op && HC.todo[s].load(std::memory_order_relaxed) == all && (b < 0 || HC.score[HC.key[s]] < HC.score[HC.key[b]])) b = s;
+        if (b < 0) return -1;
+        int w = all; if (HC.todo[b].compare_exchange_strong(w, 0)) { HC.left[b] = 0; HC_ncut++; return b; }
+    }
+}
 static void hc_take(int s, int k) {
     if (HC.key[s] >= 0) { HC.of[HC.key[s]] = -1; HC.m->b[HC.key[s] / HC.nexp].ex[HC.key[s] % HC.nexp] = HC.ox[HC.key[s]]; }   /* (an expert across two files: its pieces apart) */
     HC.key[s] = k; HC.of[k] = s; hc_point(k, hc_data(s));
@@ -106,13 +118,22 @@ static void hc_fetch(const int *ks, int n, long long until, bool bg = false, boo
             HC.hold[s] = std::max(HC.hold[s], until);
             if (bg || guess || HC.todo[s].load() == 0) continue;   /* else queued behind the warm start: ahead of it now */
         } else {
-            s = hc_victim(false); if (s < 0) continue;
+            s = hc_victim(false); if (s < 0 && !bg && !guess) s = hc_cut();
+            if (s < 0) continue;
             if (guess) { HC.guess++; HC.gmark[k] = 1; }
             hc_take(s, k); HC.hold[s] = until; HC.left[s] = HC.parts; HC.todo[s] = (1 << HC.parts) - 1; HC.ssd++;
         }
         pthread_mutex_lock(&HC.mu); for (int p = 0; p < HC.parts; p++) (guess ? HC.mid : bg ? HC.lo : HC.hi).push_back(s * HC.parts + p); pthread_mutex_unlock(&HC.mu); any = true;
     }
     if (any) pthread_cond_broadcast(&HC.cv);
+}
+/* experts about to be read that found no slot when they were asked for: asked again, else whole from the OS (128 KB a call: more is cut) */
+static void hc_again(const int *ks, int n) {
+    for (int i = 0; i < n; i++) if (HC.of[ks[i]] < 0 && HC.kf[ks[i]] >= 0) {
+        hc_fetch(ks + i, 1, HC.op); if (HC.of[ks[i]] >= 0) continue;
+        HC_nmap++; const uintptr_t a = (uintptr_t)HC.orig[ks[i]] & ~(uintptr_t)4095, z = (uintptr_t)HC.orig[ks[i]] + HC.run;
+        for (uintptr_t q = a; q < z; q += 128 << 10) (void)madvise((void *)q, std::min((size_t)(z - q), (size_t)128 << 10), MADV_WILLNEED);
+    }
 }
 static inline bool hc_ready(int k) { const int s = HC.of[k]; return s >= 0 && HC.left[s].load(std::memory_order_acquire) == 0; }
 static inline bool hc_pinned(int k) { if (!HC.on || HC.kf[k] < 0) return false; const int s = HC.of[k]; return s >= 0 && s < HC.npin; }

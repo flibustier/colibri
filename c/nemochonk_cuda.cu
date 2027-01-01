@@ -2458,7 +2458,7 @@ static int experts_in(NcModel *m, int bi, const int *ids, ExP &p, int *on_cpu, i
         for (int i = 0; i < nm; i++) if (HC.gmark[want[i]]) { HC.gused++; HC.gmark[want[i]] = 0; }
         if (D.same_step && !HC.wbq.empty()) hc_settle(want, nm);
         if (HC.check) for (int k = 0; k < m->topk; k++) if (slot[k] >= 0) hc_check_card(bi * m->nexp + ids[k], slot[k]);
-        hc_fetch(want, nm, HC.op); if (HC_det) for (int i = 0; i < nm; i++) hc_wait(want[i]);
+        hc_fetch(want, nm, HC.op); hc_again(want, nm); if (HC_det) for (int i = 0; i < nm; i++) hc_wait(want[i]);
         const int most = (int)ceil(nm * D.gpu_share - 1e-9);
         *ncpu = 0;
         static const int pin1 = getenv("NC_HOST_PIN_FIRST") ? atoi(getenv("NC_HOST_PIN_FIRST")) : 0;   /* the card takes the ones in pinned RAM, which go to it as they are; the CPU the others, whose copy to the staging costs it as much as their product */
@@ -5044,6 +5044,7 @@ static void gemm_b(float *y, const float *x, const DMat &m, int nt, int ep) {
 static void pf_upload(NcModel *m, int bi, int bk, const int *es, int n, int p0) {
     const Block *B = &m->b[bi]; const size_t sb = D.slot_bytes, s1o = (size_t)m->einter * (m->lat / 2), w2o = s1o + (size_t)m->einter * (m->lat / 32), s2o = w2o + (size_t)m->lat * (m->einter / 2);
     static const int direct = getenv("NC_HOST_DIRECT") ? atoi(getenv("NC_HOST_DIRECT")) : 1;
+    { std::vector<int> ks; for (int i = 0; i < n; i++) ks.push_back(bi * m->nexp + es[i]); hc_again(ks.data(), n); }
     std::vector<char> own((size_t)n, 0); uint8_t *st0 = PF.stage + (size_t)bk * PF.R * sb, *rg = PF.ring + (size_t)bk * PF.R * sb;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < n; i++) {
@@ -5869,6 +5870,7 @@ static void hc_stats(void) {
                 all ? 100.0 * (D.hits - h0) / all : 0.0, all, D.cpu_n - c0, HC.ram - r0, HC.ssd - s0, (b - b0) / 1e9, HC.prom - p0, HC.scr - x0, HC.wb - w0, HC.check ? (HC.nbad ? ", CHECK: BAD EXPERTS" : ", check: all good") : "");
         fprintf(stderr, "nemochonk hostcache: decode: the card's picks %.2f s, SSD %.2f s (%lld waits), CPU products %.2f s, staging %.2f s\n", HC.tr, HC.tw, HC.nw, HC.tc, HC.ts); HC.tr = HC.tw = HC.tc = HC.ts = 0; HC.nw = 0;
         if (HC.guess) fprintf(stderr, "nemochonk hostcache: guesses read %lld, of them used %lld\n", HC.guess, HC.gused);
+        if (HC_ncut || HC_nmap) fprintf(stderr, "nemochonk hostcache: %lld reads of the warm start given up for a request's, %lld experts read through the mapping\n", HC_ncut, HC_nmap);
         if (HC.check) fprintf(stderr, "nemochonk hostcache: %lld checked, %lld bad\n", HC.nchk, HC.nbad);
         h0 = D.hits; m0 = D.misses; c0 = D.cpu_n; r0 = HC.ram; s0 = HC.ssd; w0 = HC.wb; x0 = HC.scr; p0 = HC.prom; b0 = b;
     }
