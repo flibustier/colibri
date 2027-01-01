@@ -54,6 +54,7 @@ typedef struct {
     const float *vis_rows; const int *vis_map; int vis_len;
     int advise;   /* nc_advise_on: set once the shards are mapped */
     int rb_logit;         /* the router's bias for the choice: 0 on its sigmoid scores (Nano), 1 on its logits (Flash) */
+    int nfile, *ffd; const uint8_t **fbase; size_t *fsize;   /* the shard files as mapped (the experts' own cache reads them) */
     float gmin;           /* the GDP's log decay no lower than this (gdp.decay.lower_bound; -INFINITY none) */
 } NcModel;
 /* NC_ADVISE: an expert about to be read asked of the OS whole. The shards are mapped, so one the page cache does not
@@ -140,7 +141,7 @@ void nc_cpu_expert_mx(const NcModel *m, const Expert *x, uint8_t *dst);
  * same loader with CUDA). Its one export, nc_gpu_open,
  * takes the host's two CPU experts (a DLL cannot call into the program that loaded it) and fills the table. The
  * structures cross the boundary as they are: ints, floats and pointers, the same layout under MSVC and MinGW. */
-#define NC_GPU_ABI 6
+#define NC_GPU_ABI 7
 typedef struct {
     void (*expert)(const NcModel *m, const Expert *x, const float *lat, float *out);
     void (*expert_rows)(const NcModel *m, const Expert *x, const float *lat, int S, float *out);

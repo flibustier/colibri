@@ -360,6 +360,8 @@ static void load(const char *dir) {
         if (compat_map_readonly(g_S.fds[f], 0, (size_t)g_S.sizes[f], &mp, &d)) { perror("nemochonk: mapping a shard"); exit(1); }
         g_base[f] = (uint8_t *)d;
     }
+    M.nfile = g_S.nfd; M.ffd = xz(sizeof(int) * (size_t)g_S.nfd); M.fbase = xz(sizeof(uint8_t *) * (size_t)g_S.nfd); M.fsize = xz(sizeof(size_t) * (size_t)g_S.nfd);
+    for (int f = 0; f < g_S.nfd; f++) { M.ffd[f] = g_S.fds[f]; M.fbase[f] = g_base[f]; M.fsize[f] = (size_t)g_S.sizes[f]; }
     { size_t sb = 0; for (int f = 0; f < g_S.nfd; f++) sb += (size_t)g_S.sizes[f];
       M.advise = nc_advise_pick(sb);
       if (getenv("NC_ADVISE") == NULL && M.advise)
@@ -1624,8 +1626,11 @@ int main(int argc, char **argv) {
         if (cuda && !(e && *e == '0') && M.ctx >= 256 && !(getenv("NC_PREFILL") && !atoi(getenv("NC_PREFILL")))) {
             const double t0 = now(); int wt[129], b[16]; float v[16];
             for (int i = 0; i < 129; i++) wt[i] = (1000 + (i * 37) % 4096) % M.vocab;
+            const int hc = getenv("NC_HOST_GB") != NULL;   /* (nemochonk_hostcache.h: from what is in RAM and on the card, nothing read for it) */
+            if (hc) state_op(cuda, 5);
             nc_cuda_prefill(&M, wt, 128);
             step(cuda, wt[128], NULL, top, b, v);
+            if (hc) state_op(cuda, 6);
             state_op(cuda, 0); M.pos = 0;
             fprintf(stderr, "nemochonk: the prompt's path warmed in %.0f ms (NC_PF_WARM=0: not)\n", (now() - t0) * 1e3);
         }
@@ -1650,6 +1655,19 @@ int main(int argc, char **argv) {
     }
     if (n < 64) { printf("token:"); for (int i = 0; i < n; i++) printf(" %d", ids[i]); printf("\n"); }
     float *lg = xm((size_t)M.out.O * 4);
+#ifdef NC_CUDA
+    if (cuda && getenv("NC_NLL")) {   /* NC_NLL=F: the text's own tokens from F on, one at a time: the mean of -log p, and how often the first pick is right */
+        int f = atoi(getenv("NC_NLL")); if (f < 9) f = 9; if (f > n - 1) f = n - 1;
+        int b1[16]; float v1[16]; double nll = 0; long hit = 0, c = 0; const int pc = getenv("NC_NLL_PIECE") ? atoi(getenv("NC_NLL_PIECE")) : f;   /* the text before F read in pieces of so many tokens */
+        for (int i = 0; i < f - 1; i += pc) { const double b = now(); const int k = f - 1 - i < pc ? f - 1 - i : pc; nc_cuda_prefill(&M, ids + i, k); fprintf(stderr, "piece of %d: %.2f s\n", k, now() - b); }
+        const double a = now();
+        for (int i = f - 1; i + 1 < n; i++) {
+            nc_cuda_forward(&M, ids[i], lg, 1, b1, v1); float mx = -INFINITY; int am = 0; for (int j = 0; j < M.out.O; j++) if (lg[j] > mx) { mx = lg[j]; am = j; }
+            double z = 0; for (int j = 0; j < M.out.O; j++) z += exp((double)(lg[j] - mx)); nll += log(z) - (double)(lg[ids[i + 1]] - mx); hit += am == ids[i + 1]; c++;
+        }
+        fprintf(stderr, "nemochonk nll: %ld tokens, mean %.4f, first pick right %.2f%%, %.1f tok/s\n", c, nll / c, 100.0 * hit / c, c / (now() - a)); { char st[256]; nc_cuda_stats(st, sizeof st); fprintf(stderr, "nemochonk cuda: %s\n", st); } return 0;
+    }
+#endif
     double tp0 = now();
     int best[16]; float bv[16]; const int K = top;
     int i0 = 0;
